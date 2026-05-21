@@ -18,10 +18,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--normalize",
-        choices=["none", "0_1"],
+        choices=["none", "0_1", "minus_0.5_div_0.5"],
         default="none",
-        help="是否把图片从 0-255 归一化到 0-1。",
+        help="输入归一化方式；OCR CTC 模型通常用 minus_0.5_div_0.5。",
     )
+    parser.add_argument("--channels", type=int, choices=[1, 3], default=3, help="输入通道数，OCR 灰度模型填 1。")
+    parser.add_argument("--charset", help="可选 OCR 字符集文件，配合 --ctc-decode 解码第一路输出。")
+    parser.add_argument("--ctc-decode", action="store_true", help="把第一路 [B,T,C] CTC 输出贪心解码为车牌。")
     return parser
 
 
@@ -40,11 +43,19 @@ def main() -> int:
     if image is None:
         raise RuntimeError(f"无法读取测试图片：{image_path}")
 
-    image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    image = cv2.resize(image, (args.width, args.height), interpolation=cv2.INTER_LINEAR)
-    tensor = image.astype(np.float32 if args.normalize == "0_1" else np.uint8)
+    if args.channels == 1:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        image = cv2.resize(image, (args.width, args.height), interpolation=cv2.INTER_LINEAR)
+        tensor = image[:, :, None]
+    else:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        tensor = cv2.resize(image, (args.width, args.height), interpolation=cv2.INTER_LINEAR)
+
+    tensor = tensor.astype(np.float32 if args.normalize != "none" else np.uint8)
     if args.normalize == "0_1":
         tensor = tensor / 255.0
+    elif args.normalize == "minus_0.5_div_0.5":
+        tensor = (tensor / 255.0 - 0.5) / 0.5
     if args.layout == "nchw":
         tensor = np.transpose(tensor, (2, 0, 1))
     tensor = np.expand_dims(tensor, axis=0)
@@ -70,7 +81,36 @@ def main() -> int:
     for index, output in enumerate(outputs):
         array = np.asarray(output)
         print(f"输出 {index}: shape={array.shape}, dtype={array.dtype}")
+    if args.ctc_decode:
+        if not args.charset:
+            raise RuntimeError("--ctc-decode 需要同时提供 --charset。")
+        charset = "".join(char for char in Path(args.charset).read_text(encoding="utf-8") if not char.isspace())
+        text, confidence = _ctc_greedy_decode(np.asarray(outputs[0]), charset)
+        print(f"OCR 解码：{text or 'UNKNOWN'}，置信度：{confidence:.4f}")
     return 0
+
+
+def _ctc_greedy_decode(logits, charset: str, blank_index: int = 0) -> tuple[str, float]:
+    import numpy as np
+
+    values = np.asarray(logits)
+    if values.ndim == 3:
+        values = values[0]
+    shifted = values - values.max(axis=-1, keepdims=True)
+    probs = np.exp(shifted) / np.exp(shifted).sum(axis=-1, keepdims=True)
+    ids = probs.argmax(axis=-1)
+    best_probs = probs.max(axis=-1)
+    chars: list[str] = []
+    scores: list[float] = []
+    previous = blank_index
+    for token, probability in zip(ids.tolist(), best_probs.tolist()):
+        if token != blank_index and token != previous:
+            index = int(token) - 1
+            if 0 <= index < len(charset):
+                chars.append(charset[index])
+                scores.append(float(probability))
+        previous = int(token)
+    return "".join(chars), sum(scores) / len(scores) if scores else 0.0
 
 
 if __name__ == "__main__":

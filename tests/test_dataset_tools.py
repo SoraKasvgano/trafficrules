@@ -1,8 +1,17 @@
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 
-from trafficrules.dataset_tools import _bbox_to_yolo_label, parse_ccpd_filename
+from trafficrules.dataset_tools import (
+    _bbox_to_yolo_label,
+    create_synthetic_ocr_dataset,
+    create_synthetic_plate_dataset,
+    export_ocr_crops_from_yolo_dataset,
+    extract_video_frames_to_dataset,
+    parse_ccpd_filename,
+)
 
 
 class DatasetToolsTest(unittest.TestCase):
@@ -17,6 +26,74 @@ class DatasetToolsTest(unittest.TestCase):
         assert annotation is not None
         self.assertEqual(annotation["bbox"], (154.0, 383.0, 386.0, 473.0))
         self.assertEqual(annotation["plate"], "粤AY339S")
+
+    def test_extract_video_frames_to_dataset(self) -> None:
+        try:
+            import cv2
+            import numpy as np
+        except ImportError as exc:
+            raise unittest.SkipTest("缺少 opencv/numpy，跳过视频抽帧测试") from exc
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            video_path = root / "sample.mp4"
+            writer = cv2.VideoWriter(
+                str(video_path),
+                cv2.VideoWriter_fourcc(*"mp4v"),
+                4,
+                (64, 48),
+            )
+            try:
+                for index in range(8):
+                    frame = np.full((48, 64, 3), index * 20, dtype=np.uint8)
+                    writer.write(frame)
+            finally:
+                writer.release()
+
+            result = extract_video_frames_to_dataset(
+                input_path=video_path,
+                output_dir=root / "dataset",
+                split="train",
+                target_fps=2,
+                max_frames=3,
+            )
+
+            self.assertEqual(result.frames, 3)
+            self.assertEqual(len(list((root / "dataset" / "images" / "train").glob("*.jpg"))), 3)
+            self.assertTrue((root / "dataset" / "dataset.yaml").is_file())
+
+    def test_create_synthetic_ocr_dataset(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = create_synthetic_ocr_dataset(
+                output_dir=Path(temp_dir) / "ocr",
+                train_count=3,
+                val_count=2,
+            )
+
+            self.assertEqual(result.train_images, 3)
+            self.assertEqual(result.val_images, 2)
+            self.assertTrue(result.train_manifest.is_file())
+            self.assertTrue(result.charset_path.is_file())
+            self.assertEqual(len(result.val_manifest.read_text(encoding="utf-8").splitlines()), 2)
+
+    def test_export_ocr_crops_from_yolo_dataset(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            plate = create_synthetic_plate_dataset(
+                output_dir=root / "plate_det",
+                train_count=2,
+                val_count=1,
+            )
+
+            result = export_ocr_crops_from_yolo_dataset(
+                dataset_dir=plate.dataset_dir,
+                output_dir=root / "ocr",
+            )
+
+            self.assertEqual(result.train_images, 2)
+            self.assertEqual(result.val_images, 1)
+            self.assertTrue((result.dataset_dir / "images" / "train").is_dir())
+            self.assertTrue(result.charset_path.read_text(encoding="utf-8").strip())
 
 
 if __name__ == "__main__":

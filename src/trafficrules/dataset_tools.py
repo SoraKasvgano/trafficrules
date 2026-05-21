@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import random
 import shutil
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -20,6 +21,24 @@ class DemoDatasetResult:
 class YoloDatasetResult:
     dataset_dir: Path
     yaml_path: Path
+    train_images: int
+    val_images: int
+
+
+@dataclass(frozen=True, slots=True)
+class FrameExtractionResult:
+    dataset_dir: Path
+    split: str
+    frames: int
+    image_dir: Path
+
+
+@dataclass(frozen=True, slots=True)
+class OcrDatasetResult:
+    dataset_dir: Path
+    train_manifest: Path
+    val_manifest: Path
+    charset_path: Path
     train_images: int
     val_images: int
 
@@ -93,6 +112,7 @@ CCPD_ADS = [
     "8",
     "9",
 ]
+OCR_SMOKE_CHARSET = "123456789ABCDEFGHJKLMNPRTUVWY"
 
 
 def create_vehicle_demo_dataset(
@@ -218,6 +238,66 @@ def create_synthetic_road_dataset(
     return YoloDatasetResult(output, yaml_path, train_count, val_count)
 
 
+def create_synthetic_ocr_dataset(
+    output_dir: str | Path = "datasets/plate_ocr_synthetic",
+    train_count: int = 200,
+    val_count: int = 50,
+    plate_length: int = 6,
+    width: int = 144,
+    height: int = 32,
+    seed: int = 2028,
+    charset: str = OCR_SMOKE_CHARSET,
+) -> OcrDatasetResult:
+    """生成轻量 OCR smoke 数据集。
+
+    该数据集使用 OpenCV 内置字体生成英文/数字车牌裁剪图，只用于验证 OCR
+    数据格式和识别接口，不代表中文真实车牌 OCR 精度。
+    """
+
+    import cv2
+    import numpy as np
+
+    output = Path(output_dir)
+    rng = random.Random(seed)
+    manifests = {
+        "train": output / "train.txt",
+        "val": output / "val.txt",
+    }
+    for split in ["train", "val"]:
+        (output / "images" / split).mkdir(parents=True, exist_ok=True)
+        manifests[split].write_text("", encoding="utf-8")
+
+    counts = {"train": train_count, "val": val_count}
+    for split, count in counts.items():
+        with manifests[split].open("a", encoding="utf-8") as manifest:
+            for index in range(count):
+                text = "".join(rng.choice(charset) for _ in range(plate_length))
+                image = _make_synthetic_ocr_plate_crop(cv2, np, rng, text, width, height)
+                filename = f"{split}_{index:05d}.jpg"
+                relative_path = f"images/{split}/{filename}"
+                cv2.imwrite(str(output / relative_path), image)
+                manifest.write(f"{relative_path} {text}\n")
+
+    charset_path = output / "charset.txt"
+    charset_path.write_text("".join(sorted(set(charset))) + "\n", encoding="utf-8")
+    (output / "meta.json").write_text(
+        json.dumps(
+            {
+                "type": "synthetic_ocr_smoke",
+                "plate_length": plate_length,
+                "width": width,
+                "height": height,
+                "charset": "".join(sorted(set(charset))),
+                "note": "仅用于 OCR 链路烟测，不代表真实中文车牌精度。",
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return OcrDatasetResult(output, manifests["train"], manifests["val"], charset_path, train_count, val_count)
+
+
 def import_ccpd_plate_dataset(
     source_dir: str | Path,
     output_dir: str | Path = "datasets/plate_ccpd",
@@ -272,6 +352,147 @@ def import_ccpd_plate_dataset(
     return YoloDatasetResult(output, yaml_path, train_count, val_count)
 
 
+def extract_video_frames_to_dataset(
+    input_path: str | Path,
+    output_dir: str | Path,
+    split: str = "train",
+    target_fps: float = 2.0,
+    max_frames: int | None = None,
+    prefix: str | None = None,
+    classes: list[str] | None = None,
+) -> FrameExtractionResult:
+    """把视频按固定 FPS 抽帧到 YOLO 数据集 images 目录。"""
+
+    import cv2
+
+    if target_fps <= 0:
+        raise ValueError("target_fps 必须大于 0")
+    split = _normalize_split(split)
+    source = Path(input_path)
+    output = Path(output_dir)
+    image_dir = output / "images" / split
+    label_dir = output / "labels" / split
+    image_dir.mkdir(parents=True, exist_ok=True)
+    label_dir.mkdir(parents=True, exist_ok=True)
+    if not list(output.glob("*.yaml")) and not list(output.glob("*.yml")):
+        _write_yolo_yaml(output, f"{output.name}.yaml", classes or ["license_plate"])
+
+    capture = cv2.VideoCapture(str(source))
+    if not capture.isOpened():
+        raise RuntimeError(f"无法打开视频：{source}")
+
+    source_fps = float(capture.get(cv2.CAP_PROP_FPS) or 0)
+    source_fps = source_fps if source_fps > 0 else 25.0
+    step = max(1, round(source_fps / target_fps))
+    name_prefix = prefix or source.stem
+    saved = 0
+    frame_index = 0
+    try:
+        while True:
+            ok, frame = capture.read()
+            if not ok:
+                break
+            if frame_index % step == 0:
+                target = _unique_path(image_dir / f"{_safe_stem(name_prefix)}_{frame_index:08d}.jpg")
+                cv2.imwrite(str(target), frame)
+                saved += 1
+                if max_frames is not None and saved >= max_frames:
+                    break
+            frame_index += 1
+    finally:
+        capture.release()
+
+    return FrameExtractionResult(dataset_dir=output, split=split, frames=saved, image_dir=image_dir)
+
+
+def export_ocr_crops_from_yolo_dataset(
+    dataset_dir: str | Path,
+    output_dir: str | Path = "datasets/plate_ocr",
+    crop_width: int = 160,
+    crop_height: int = 48,
+    padding_ratio: float = 0.08,
+    label_source: str | Path | None = None,
+) -> OcrDatasetResult:
+    """从 YOLO 车牌检测数据集裁剪 OCR 训练图。
+
+    输入数据集应包含 images/train、labels/train、images/val、labels/val。
+    车牌文字来源优先级：
+    1. 显式 label_source。
+    2. dataset_dir/ocr_train.txt 与 dataset_dir/ocr_val.txt。
+    3. CCPD 文件名解析。
+    """
+
+    import cv2
+
+    source = Path(dataset_dir)
+    output = Path(output_dir)
+    manifests = {
+        "train": output / "train.txt",
+        "val": output / "val.txt",
+    }
+    for split in ["train", "val"]:
+        (output / "images" / split).mkdir(parents=True, exist_ok=True)
+        manifests[split].write_text("", encoding="utf-8")
+
+    charset: set[str] = set()
+    counts = {"train": 0, "val": 0}
+    explicit_labels = _load_ocr_label_manifest(Path(label_source), source) if label_source else {}
+
+    for split in ["train", "val"]:
+        split_labels = dict(explicit_labels)
+        split_labels.update(_load_ocr_label_manifest(source / f"ocr_{split}.txt", source))
+        image_dir = source / "images" / split
+        label_dir = source / "labels" / split
+        if not image_dir.exists():
+            continue
+
+        with manifests[split].open("a", encoding="utf-8") as manifest:
+            for image_path in sorted(_iter_images(image_dir)):
+                text = _lookup_ocr_label(image_path, source, split_labels)
+                if not text:
+                    continue
+                yolo_label = label_dir / f"{image_path.stem}.txt"
+                boxes = _read_yolo_boxes(yolo_label)
+                if not boxes:
+                    continue
+                image = cv2.imread(str(image_path))
+                if image is None:
+                    continue
+                height, width = image.shape[:2]
+                for box_index, (_, cx, cy, bw, bh) in enumerate(boxes):
+                    x1, y1, x2, y2 = _normalized_yolo_to_xyxy(cx, cy, bw, bh, width, height, padding_ratio)
+                    crop = image[y1:y2, x1:x2]
+                    if crop.size == 0:
+                        continue
+                    crop = cv2.resize(crop, (crop_width, crop_height), interpolation=cv2.INTER_LINEAR)
+                    filename = f"{image_path.stem}_{box_index:02d}.jpg"
+                    relative_path = f"images/{split}/{filename}"
+                    cv2.imwrite(str(output / relative_path), crop)
+                    manifest.write(f"{relative_path} {text}\n")
+                    charset.update(text)
+                    counts[split] += 1
+
+    charset_path = output / "charset.txt"
+    charset_path.write_text("".join(sorted(charset)) + "\n", encoding="utf-8")
+    (output / "meta.json").write_text(
+        json.dumps(
+            {
+                "type": "ocr_crops_from_yolo",
+                "source_dataset": str(source),
+                "crop_width": crop_width,
+                "crop_height": crop_height,
+                "padding_ratio": padding_ratio,
+                "train_images": counts["train"],
+                "val_images": counts["val"],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return OcrDatasetResult(output, manifests["train"], manifests["val"], charset_path, counts["train"], counts["val"])
+
+
 def parse_ccpd_filename(filename: str) -> dict | None:
     stem = Path(filename).stem
     parts = stem.split("-")
@@ -305,6 +526,27 @@ def _prepare_yolo_dirs(output: Path) -> None:
         ocr_path = output / f"ocr_{split}.txt"
         if ocr_path.exists():
             ocr_path.unlink()
+
+
+def _normalize_split(split: str) -> str:
+    if split not in {"train", "val"}:
+        raise ValueError("split 只能是 train 或 val")
+    return split
+
+
+def _safe_stem(value: str) -> str:
+    cleaned = "".join(char if char.isalnum() or char in {"_", "-"} else "_" for char in value.strip())
+    return cleaned or "frame"
+
+
+def _unique_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    for index in range(1, 10_000):
+        candidate = path.with_name(f"{path.stem}_{index}{path.suffix}")
+        if not candidate.exists():
+            return candidate
+    raise RuntimeError(f"无法生成唯一文件名：{path}")
 
 
 def _write_yolo_yaml(output: Path, filename: str, names: list[str]) -> Path:
@@ -382,6 +624,44 @@ def _make_synthetic_plate_image(cv2, np, rng: random.Random, width: int, height:
     return image, (plate_x1, plate_y1, plate_x2, plate_y2), plate_text
 
 
+def _make_synthetic_ocr_plate_crop(cv2, np, rng: random.Random, text: str, width: int, height: int):
+    image = np.zeros((height, width, 3), dtype=np.uint8)
+    plate_color = (rng.randint(160, 230), rng.randint(60, 130), rng.randint(10, 50))
+    if rng.random() < 0.25:
+        plate_color = (40, rng.randint(130, 210), 45)
+    image[:, :] = plate_color
+
+    char_w = width / max(1, len(text))
+    template_h = 32
+    template_w = 24
+    for index, char in enumerate(text):
+        template = _render_ocr_template_char(cv2, np, char, template_w, template_h)
+        cell_x1 = int(index * char_w)
+        cell_x2 = int((index + 1) * char_w)
+        target_w = max(1, cell_x2 - cell_x1)
+        target_h = min(height, template_h)
+        glyph = cv2.resize(template, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+        y1 = (height - target_h) // 2
+        mask = glyph > 0
+        cell = image[y1 : y1 + target_h, cell_x1:cell_x2]
+        cell[mask] = (255, 255, 255)
+
+    return image
+
+
+def _render_ocr_template_char(cv2, np, char: str, char_width: int, char_height: int):
+    canvas = np.zeros((char_height, char_width), dtype=np.uint8)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = char_height / 34
+    thickness = max(1, round(char_height / 22))
+    (tw, th), baseline = cv2.getTextSize(char, font, font_scale, thickness)
+    x = max(0, (char_width - tw) // 2)
+    y = max(th, (char_height + th) // 2 - baseline // 2)
+    cv2.putText(canvas, char, (x, y), font, font_scale, 255, thickness, cv2.LINE_AA)
+    _, canvas = cv2.threshold(canvas, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    return canvas
+
+
 def _make_synthetic_road_image(cv2, np, rng: random.Random, width: int, height: int):
     image = np.zeros((height, width, 3), dtype=np.uint8)
     image[:, :] = (80, 82, 78)
@@ -455,6 +735,71 @@ def _read_image_size(image_path: Path) -> tuple[int, int]:
         raise RuntimeError(f"无法读取图片：{image_path}")
     height, width = image.shape[:2]
     return width, height
+
+
+def _read_yolo_boxes(label_path: Path) -> list[tuple[int, float, float, float, float]]:
+    if not label_path.exists():
+        return []
+    boxes: list[tuple[int, float, float, float, float]] = []
+    for line in label_path.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) != 5:
+            continue
+        boxes.append((int(parts[0]), float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])))
+    return boxes
+
+
+def _normalized_yolo_to_xyxy(
+    cx: float,
+    cy: float,
+    bw: float,
+    bh: float,
+    image_width: int,
+    image_height: int,
+    padding_ratio: float,
+) -> tuple[int, int, int, int]:
+    pad_w = bw * padding_ratio
+    pad_h = bh * padding_ratio
+    x1 = int(max(0, (cx - bw / 2 - pad_w) * image_width))
+    y1 = int(max(0, (cy - bh / 2 - pad_h) * image_height))
+    x2 = int(min(image_width, (cx + bw / 2 + pad_w) * image_width))
+    y2 = int(min(image_height, (cy + bh / 2 + pad_h) * image_height))
+    return x1, y1, x2, y2
+
+
+def _load_ocr_label_manifest(path: Path, dataset_dir: Path) -> dict[str, str]:
+    labels: dict[str, str] = {}
+    if not path.exists():
+        return labels
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(maxsplit=1)
+        if len(parts) != 2:
+            continue
+        image_part, text = parts
+        image_path = Path(image_part)
+        if not image_path.is_absolute():
+            image_path = dataset_dir / image_path
+        labels[str(image_path.resolve())] = text.strip()
+        labels[image_path.name] = text.strip()
+    return labels
+
+
+def _lookup_ocr_label(image_path: Path, dataset_dir: Path, labels: dict[str, str]) -> str | None:
+    resolved = str(image_path.resolve())
+    if resolved in labels:
+        return labels[resolved]
+    if image_path.name in labels:
+        return labels[image_path.name]
+    relative = image_path.resolve().relative_to(dataset_dir.resolve()).as_posix()
+    if str(dataset_dir / relative) in labels:
+        return labels[str(dataset_dir / relative)]
+    parsed = parse_ccpd_filename(image_path.name)
+    if parsed is not None:
+        return str(parsed["plate"])
+    return None
 
 
 def _parse_ccpd_bbox(value: str) -> tuple[float, float, float, float]:

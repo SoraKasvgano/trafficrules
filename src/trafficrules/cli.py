@@ -8,16 +8,27 @@ from .benchmark import benchmark_multi_object
 from .config import load_config
 from .dataset_tools import (
     create_synthetic_plate_dataset,
+    create_synthetic_ocr_dataset,
     create_synthetic_road_dataset,
     create_vehicle_demo_dataset,
+    extract_video_frames_to_dataset,
+    export_ocr_crops_from_yolo_dataset,
     import_ccpd_plate_dataset,
 )
+from .deployment_package import create_deployment_package
 from .demo_yolo import process_demo_image, process_demo_video
 from .export import export_yolo_model
 from .event_archive import DEFAULT_ASSET_NAMES, EventArchive
 from .maintenance import EventMaintenance
+from .ocr_training import export_ocr_to_onnx, train_ocr_ctc
 from .pipeline import TrafficRulesPipeline
-from .plate import HyperLPR3PlateReader, read_plate_from_file
+from .plate import (
+    HyperLPR3PlateReader,
+    read_onnx_ctc_plate_from_file,
+    read_plate_from_file,
+    read_template_plate_from_file,
+    read_torch_ctc_plate_from_file,
+)
 from .review import EventStore, run_review_server
 from .sample_assets import install_ultralytics_demo_assets
 from .training_ui import run_training_ui
@@ -164,6 +175,27 @@ def build_parser() -> argparse.ArgumentParser:
     ccpd_import.add_argument("--output", default="datasets/plate_ccpd", help="输出数据集目录。")
     ccpd_import.add_argument("--max-images", type=int, help="最多导入图片数量。")
     ccpd_import.add_argument("--val-ratio", type=float, default=0.2, help="验证集比例。")
+    extract_frames = dataset_subparsers.add_parser("extract-frames", help="从视频抽帧到 YOLO 数据集图片目录。")
+    extract_frames.add_argument("--input", required=True, help="输入视频路径。")
+    extract_frames.add_argument("--output", default="datasets/plate_manual", help="输出数据集目录。")
+    extract_frames.add_argument("--split", choices=["train", "val"], default="train", help="写入 train 或 val。")
+    extract_frames.add_argument("--fps", type=float, default=2.0, help="抽帧 FPS。")
+    extract_frames.add_argument("--max-frames", type=int, help="最多抽取帧数。")
+    extract_frames.add_argument("--prefix", help="输出图片文件名前缀。")
+    extract_frames.add_argument("--classes", default="license_plate", help="新建 yaml 时使用的类别，逗号分隔。")
+    ocr_synth = dataset_subparsers.add_parser("create-synthetic-ocr", help="生成合成车牌 OCR smoke 数据集。")
+    ocr_synth.add_argument("--output", default="datasets/plate_ocr_synthetic", help="输出 OCR 数据集目录。")
+    ocr_synth.add_argument("--train-count", type=int, default=200, help="训练图片数量。")
+    ocr_synth.add_argument("--val-count", type=int, default=50, help="验证图片数量。")
+    ocr_synth.add_argument("--plate-length", type=int, default=6, help="合成车牌字符数。")
+    ocr_synth.add_argument("--charset", default="123456789ABCDEFGHJKLMNPRTUVWY", help="合成字符集。")
+    ocr_crops = dataset_subparsers.add_parser("export-ocr-crops", help="从 YOLO 车牌框裁剪 OCR 数据集。")
+    ocr_crops.add_argument("--dataset", required=True, help="输入 YOLO 车牌检测数据集目录。")
+    ocr_crops.add_argument("--output", default="datasets/plate_ocr", help="输出 OCR 数据集目录。")
+    ocr_crops.add_argument("--crop-width", type=int, default=160, help="OCR 裁剪宽度。")
+    ocr_crops.add_argument("--crop-height", type=int, default=48, help="OCR 裁剪高度。")
+    ocr_crops.add_argument("--padding-ratio", type=float, default=0.08, help="车牌框扩边比例。")
+    ocr_crops.add_argument("--label-source", help="可选 OCR 标签清单，格式：图片路径 车牌号。")
 
     train_parser = subparsers.add_parser("train", help="训练/微调模型。")
     train_subparsers = train_parser.add_subparsers(dest="train_command", required=True)
@@ -176,6 +208,20 @@ def build_parser() -> argparse.ArgumentParser:
     train_yolo.add_argument("--device", default="cpu", help="训练设备，例如 cpu、0。")
     train_yolo.add_argument("--project", default="runs/train", help="训练输出目录。")
     train_yolo.add_argument("--name", default="vehicle_demo", help="训练 run 名称。")
+    train_ocr = train_subparsers.add_parser("ocr", help="训练轻量 CTC 车牌 OCR 模型。")
+    train_ocr.add_argument("--dataset", required=True, help="OCR 数据集目录，包含 train.txt、val.txt、charset.txt。")
+    train_ocr.add_argument("--train-manifest", help="训练清单路径，默认 dataset/train.txt。")
+    train_ocr.add_argument("--val-manifest", help="验证清单路径，默认 dataset/val.txt。")
+    train_ocr.add_argument("--charset", help="字符集路径，默认 dataset/charset.txt；不存在时从清单推导。")
+    train_ocr.add_argument("--epochs", type=int, default=10, help="训练轮数。")
+    train_ocr.add_argument("--batch", type=int, default=16, help="批大小。")
+    train_ocr.add_argument("--lr", type=float, default=1e-3, help="学习率。")
+    train_ocr.add_argument("--image-width", type=int, default=160, help="OCR 输入宽度。")
+    train_ocr.add_argument("--image-height", type=int, default=48, help="OCR 输入高度。")
+    train_ocr.add_argument("--device", default="cpu", help="训练设备，例如 cpu、0。")
+    train_ocr.add_argument("--project", default="runs/ocr", help="训练输出目录。")
+    train_ocr.add_argument("--name", default="plate_ocr_ctc", help="训练 run 名称。")
+    train_ocr.add_argument("--workers", type=int, default=0, help="DataLoader workers，Windows 默认建议 0。")
 
     export_parser = subparsers.add_parser("export", help="模型导出工具。")
     export_subparsers = export_parser.add_subparsers(dest="export_command", required=True)
@@ -187,11 +233,47 @@ def build_parser() -> argparse.ArgumentParser:
     export_yolo.add_argument("--half", action="store_true", help="使用 FP16 导出。")
     export_yolo.add_argument("--no-simplify", action="store_true", help="关闭 ONNX simplify。")
     export_yolo.add_argument("--name", help="RKNN 目标平台名称，例如 rk3588。")
+    export_ocr = export_subparsers.add_parser("ocr", help="导出自训 OCR checkpoint 为 ONNX。")
+    export_ocr.add_argument("--model", required=True, help="输入 OCR best.pt/last.pt。")
+    export_ocr.add_argument("--output", help="输出 ONNX 路径，默认与模型同名 .onnx。")
+    export_ocr.add_argument("--device", default="cpu", help="导出设备。")
+    export_ocr.add_argument("--opset", type=int, default=12, help="ONNX opset。")
+
+    deploy_parser = subparsers.add_parser("deploy", help="部署包工具。")
+    deploy_subparsers = deploy_parser.add_subparsers(dest="deploy_command", required=True)
+    deploy_package = deploy_subparsers.add_parser("package", help="一键打包程序、配置和模型为部署 zip。")
+    deploy_package.add_argument("--output", default="runs/deploy/trafficrules_deploy.zip", help="输出 zip 路径。")
+    deploy_package.add_argument("--target", default="rk3588", help="目标平台，例如 rk3588、raspberry-pi、pc。")
+    deploy_package.add_argument("--name", default="trafficrules_deploy", help="部署包根目录名称。")
+    deploy_package.add_argument("--vehicle-model", help="车辆检测模型路径。")
+    deploy_package.add_argument("--plate-model", help="车牌检测模型路径。")
+    deploy_package.add_argument("--road-model", help="道路语义/信号灯模型路径。")
+    deploy_package.add_argument("--ocr-model", help="车牌 OCR 模型路径。")
+    deploy_package.add_argument("--ocr-metadata", help="OCR ONNX 元数据 JSON 或字符集文件路径。")
+    deploy_package.add_argument(
+        "--model",
+        action="append",
+        default=[],
+        help="额外模型，格式 role=path，可重复传入。",
+    )
+    deploy_package.add_argument("--deploy-config", default="configs/default.json", help="基础配置文件。")
+    deploy_package.add_argument("--deploy-catalog", default="data/violation_codes.json", help="违法代码库。")
+    deploy_package.add_argument("--no-docs", action="store_true", help="不打包 docs 文档。")
 
     plate_parser = subparsers.add_parser("plate", help="车牌识别工具。")
     plate_subparsers = plate_parser.add_subparsers(dest="plate_command", required=True)
     plate_hyperlpr = plate_subparsers.add_parser("hyperlpr3", help="使用 HyperLPR3 识别图片车牌。")
     plate_hyperlpr.add_argument("--image", required=True, help="输入图片路径。")
+    plate_template = plate_subparsers.add_parser("template", help="使用模板匹配 OCR 识别合成车牌。")
+    plate_template.add_argument("--image", required=True, help="输入车牌裁剪图片路径。")
+    plate_template.add_argument("--plate-length", type=int, default=6, help="车牌字符数。")
+    plate_template.add_argument("--charset", default="123456789ABCDEFGHJKLMNPRTUVWY", help="字符集。")
+    plate_ctc = plate_subparsers.add_parser("ctc", help="使用自训 CTC OCR 识别车牌裁剪图。")
+    plate_ctc.add_argument("--image", required=True, help="输入车牌裁剪图片路径。")
+    plate_ctc.add_argument("--model", required=True, help="OCR 模型路径，支持 .pt 或 .onnx。")
+    plate_ctc.add_argument("--backend", choices=["auto", "torch", "onnx"], default="auto", help="推理后端。")
+    plate_ctc.add_argument("--metadata", help="ONNX 元数据 JSON，默认与 ONNX 同名。")
+    plate_ctc.add_argument("--device", default="cpu", help="PyTorch 推理设备。")
 
     return parser
 
@@ -233,6 +315,8 @@ def main(argv: list[str] | None = None) -> int:
         return handle_train(args)
     if args.command == "export":
         return handle_export(args)
+    if args.command == "deploy":
+        return handle_deploy(args)
     if args.command == "plate":
         return handle_plate(args)
 
@@ -491,6 +575,50 @@ def handle_dataset(args: argparse.Namespace) -> int:
         print(f"数据配置：{result.yaml_path}")
         print(f"训练图片：{result.train_images}，验证图片：{result.val_images}")
         return 0
+    if args.dataset_command == "extract-frames":
+        result = extract_video_frames_to_dataset(
+            input_path=args.input,
+            output_dir=args.output,
+            split=args.split,
+            target_fps=args.fps,
+            max_frames=args.max_frames,
+            prefix=args.prefix,
+            classes=[item.strip() for item in args.classes.split(",") if item.strip()],
+        )
+        print(f"已抽帧到数据集：{result.dataset_dir}")
+        print(f"划分：{result.split}")
+        print(f"图片目录：{result.image_dir}")
+        print(f"抽取帧数：{result.frames}")
+        return 0
+    if args.dataset_command == "create-synthetic-ocr":
+        result = create_synthetic_ocr_dataset(
+            output_dir=args.output,
+            train_count=args.train_count,
+            val_count=args.val_count,
+            plate_length=args.plate_length,
+            charset=args.charset,
+        )
+        print(f"已生成合成 OCR 数据集：{result.dataset_dir}")
+        print(f"训练清单：{result.train_manifest}")
+        print(f"验证清单：{result.val_manifest}")
+        print(f"字符集：{result.charset_path}")
+        print(f"训练图片：{result.train_images}，验证图片：{result.val_images}")
+        return 0
+    if args.dataset_command == "export-ocr-crops":
+        result = export_ocr_crops_from_yolo_dataset(
+            dataset_dir=args.dataset,
+            output_dir=args.output,
+            crop_width=args.crop_width,
+            crop_height=args.crop_height,
+            padding_ratio=args.padding_ratio,
+            label_source=args.label_source,
+        )
+        print(f"已导出 OCR 裁剪数据集：{result.dataset_dir}")
+        print(f"训练清单：{result.train_manifest}")
+        print(f"验证清单：{result.val_manifest}")
+        print(f"字符集：{result.charset_path}")
+        print(f"训练图片：{result.train_images}，验证图片：{result.val_images}")
+        return 0
     return 2
 
 
@@ -510,6 +638,30 @@ def handle_train(args: argparse.Namespace) -> int:
         print(f"best 模型：{result.best_model}")
         print(f"last 模型：{result.last_model}")
         return 0
+    if args.train_command == "ocr":
+        default_charset = Path(args.dataset) / "charset.txt"
+        charset_path = args.charset or (default_charset if default_charset.exists() else None)
+        result = train_ocr_ctc(
+            dataset_dir=args.dataset,
+            train_manifest=args.train_manifest,
+            val_manifest=args.val_manifest,
+            charset_path=charset_path,
+            epochs=args.epochs,
+            batch=args.batch,
+            learning_rate=args.lr,
+            image_width=args.image_width,
+            image_height=args.image_height,
+            device=args.device,
+            project=args.project,
+            name=args.name,
+            workers=args.workers,
+        )
+        print(f"OCR 训练输出目录：{result.run_dir}")
+        print(f"best 模型：{result.best_model}")
+        print(f"last 模型：{result.last_model}")
+        print(f"训练指标：{result.metrics_path}")
+        print(f"字符集：{result.charset_path}")
+        return 0
     return 2
 
 
@@ -526,7 +678,53 @@ def handle_export(args: argparse.Namespace) -> int:
         )
         print(f"导出模型：{result.output}")
         return 0
+    if args.export_command == "ocr":
+        result = export_ocr_to_onnx(
+            model_path=args.model,
+            output_path=args.output,
+            device=args.device,
+            opset=args.opset,
+        )
+        print(f"导出 OCR ONNX：{result.output}")
+        print(f"元数据：{result.metadata_path}")
+        return 0
     return 2
+
+
+def handle_deploy(args: argparse.Namespace) -> int:
+    if args.deploy_command == "package":
+        model_paths = _deploy_model_paths_from_args(args)
+        result = create_deployment_package(
+            root=".",
+            output=args.output,
+            target=args.target,
+            package_name=args.name,
+            model_paths=model_paths,
+            config_path=args.deploy_config,
+            catalog_path=args.deploy_catalog,
+            include_docs=not args.no_docs,
+        )
+        print(f"部署包：{result.output}")
+        print(f"模型数量：{result.model_count}")
+        print(f"清单：{result.manifest_path}")
+        return 0
+    return 2
+
+
+def _deploy_model_paths_from_args(args: argparse.Namespace) -> dict[str, str | None]:
+    model_paths: dict[str, str | None] = {
+        "vehicle_detector": args.vehicle_model,
+        "plate_detector": args.plate_model,
+        "road_semantics": args.road_model,
+        "plate_ocr": args.ocr_model,
+        "plate_ocr_metadata": args.ocr_metadata,
+    }
+    for item in args.model:
+        if "=" not in item:
+            raise ValueError("--model 格式必须是 role=path")
+        role, path = item.split("=", 1)
+        model_paths[role.strip()] = path.strip()
+    return {role: path for role, path in model_paths.items() if path}
 
 
 def handle_plate(args: argparse.Namespace) -> int:
@@ -536,6 +734,36 @@ def handle_plate(args: argparse.Namespace) -> int:
         print(f"置信度：{result.confidence:.4f}")
         if result.bbox_xyxy is not None:
             print(f"位置：{result.bbox_xyxy}")
+        return 0
+    if args.plate_command == "template":
+        result = read_template_plate_from_file(
+            args.image,
+            charset=args.charset,
+            plate_length=args.plate_length,
+        )
+        print(f"车牌：{result.text}")
+        print(f"置信度：{result.confidence:.4f}")
+        return 0
+    if args.plate_command == "ctc":
+        model_path = Path(args.model)
+        backend = args.backend
+        if backend == "auto":
+            backend = "onnx" if model_path.suffix.lower() == ".onnx" else "torch"
+        if backend == "onnx":
+            result = read_onnx_ctc_plate_from_file(
+                args.image,
+                model_path=model_path,
+                metadata_path=args.metadata,
+            )
+        else:
+            result = read_torch_ctc_plate_from_file(
+                args.image,
+                model_path=model_path,
+                device=args.device,
+            )
+        print(f"车牌：{result.text}")
+        print(f"置信度：{result.confidence:.4f}")
+        print(f"后端：{backend}")
         return 0
     return 2
 

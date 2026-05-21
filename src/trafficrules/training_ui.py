@@ -16,11 +16,16 @@ from typing import Any, Callable
 
 from .dataset_tools import (
     YoloDatasetResult,
+    create_synthetic_ocr_dataset,
     create_synthetic_plate_dataset,
     create_synthetic_road_dataset,
+    extract_video_frames_to_dataset,
+    export_ocr_crops_from_yolo_dataset,
     import_ccpd_plate_dataset,
 )
+from .deployment_package import create_deployment_package
 from .export import export_yolo_model
+from .ocr_training import export_ocr_to_onnx, train_ocr_ctc
 from .training import train_yolo_detector
 from .vlm_annotation import OpenAICompatibleVlmAnnotator, load_vlm_config
 
@@ -105,9 +110,131 @@ class TrainingWorkspace:
             result = create_synthetic_plate_dataset(output, train_count=train_count, val_count=val_count)
         elif kind == "road":
             result = create_synthetic_road_dataset(output, train_count=train_count, val_count=val_count)
+        elif kind == "ocr":
+            ocr_result = create_synthetic_ocr_dataset(
+                output,
+                train_count=max(train_count, 20),
+                val_count=max(val_count, 10),
+            )
+            return {
+                "dataset_dir": str(ocr_result.dataset_dir),
+                "train_manifest": str(ocr_result.train_manifest),
+                "val_manifest": str(ocr_result.val_manifest),
+                "charset": str(ocr_result.charset_path),
+                "train_images": ocr_result.train_images,
+                "val_images": ocr_result.val_images,
+            }
         else:
             raise ValueError(f"未知合成数据类型：{kind}")
         return _dataset_result_to_dict(result)
+
+    def export_ocr_crops(self, source_dataset: str, output_name: str) -> dict[str, Any]:
+        result = export_ocr_crops_from_yolo_dataset(
+            dataset_dir=self._dataset_dir(source_dataset),
+            output_dir=self._dataset_dir(output_name),
+        )
+        return {
+            "dataset_dir": str(result.dataset_dir),
+            "train_manifest": str(result.train_manifest),
+            "val_manifest": str(result.val_manifest),
+            "charset": str(result.charset_path),
+            "train_images": result.train_images,
+            "val_images": result.val_images,
+        }
+
+    def start_ocr_train_job(
+        self,
+        dataset: str,
+        epochs: int,
+        batch: int,
+        learning_rate: float,
+        image_width: int,
+        image_height: int,
+        device: str,
+        name: str,
+    ) -> TrainingJob:
+        dataset_dir = self._dataset_dir(dataset)
+        charset_path = dataset_dir / "charset.txt"
+        project = self.runs_dir / "ocr"
+
+        def work(job: TrainingJob) -> None:
+            job.logs.append(f"OCR 数据集：{dataset_dir}")
+            job.logs.append(f"输入尺寸：{image_width}x{image_height}")
+            job.logs.append(f"训练设备：{device}")
+            result = train_ocr_ctc(
+                dataset_dir=dataset_dir,
+                charset_path=charset_path if charset_path.exists() else None,
+                epochs=epochs,
+                batch=batch,
+                learning_rate=learning_rate,
+                image_width=image_width,
+                image_height=image_height,
+                device=device,
+                project=project,
+                name=name,
+            )
+            job.result = {
+                "run_dir": str(result.run_dir),
+                "best_model": str(result.best_model),
+                "last_model": str(result.last_model),
+                "metrics": str(result.metrics_path),
+            }
+            job.logs.append(f"OCR best 模型：{result.best_model}")
+            job.logs.append(f"OCR 指标：{result.metrics_path}")
+
+        return self._start_job("ocr_train", work)
+
+    def start_ocr_export_job(self, model: str, output: str | None, device: str, opset: int) -> TrainingJob:
+        model_path = self._resolve_inside_root(model)
+        output_path = self._resolve_inside_root(output) if output else None
+
+        def work(job: TrainingJob) -> None:
+            job.logs.append(f"OCR checkpoint：{model_path}")
+            result = export_ocr_to_onnx(
+                model_path=model_path,
+                output_path=output_path,
+                device=device,
+                opset=opset,
+            )
+            job.result = {"output": str(result.output), "metadata": str(result.metadata_path)}
+            job.logs.append(f"OCR ONNX：{result.output}")
+            job.logs.append(f"OCR 元数据：{result.metadata_path}")
+
+        return self._start_job("ocr_export", work)
+
+    def start_deploy_package_job(
+        self,
+        output: str,
+        target: str,
+        name: str,
+        model_paths: dict[str, str],
+    ) -> TrainingJob:
+        resolved_models = {
+            role: str(self._resolve_inside_root(path))
+            for role, path in model_paths.items()
+            if path.strip()
+        }
+
+        def work(job: TrainingJob) -> None:
+            job.logs.append(f"目标平台：{target}")
+            job.logs.append(f"部署包名称：{name}")
+            for role, path in resolved_models.items():
+                job.logs.append(f"{role}: {path}")
+            result = create_deployment_package(
+                root=self.root,
+                output=output,
+                target=target,
+                package_name=name,
+                model_paths=resolved_models,
+            )
+            job.result = {
+                "output": str(result.output),
+                "manifest": result.manifest_path,
+                "model_count": str(result.model_count),
+            }
+            job.logs.append(f"部署包：{result.output}")
+
+        return self._start_job("deploy_package", work)
 
     def import_ccpd(self, source: str, name: str, max_images: int | None, val_ratio: float) -> dict[str, Any]:
         result = import_ccpd_plate_dataset(
@@ -160,6 +287,29 @@ class TrainingWorkspace:
             target.write_bytes(source_image.read_bytes())
             saved.append(target.name)
         return {"saved": saved, "source": str(source_dir)}
+
+    def extract_frames_from_video(
+        self,
+        input_path: str | Path,
+        dataset: str,
+        split: str,
+        target_fps: float,
+        max_frames: int | None = None,
+    ) -> dict[str, Any]:
+        result = extract_video_frames_to_dataset(
+            input_path=input_path,
+            output_dir=self._dataset_dir(dataset),
+            split=split,
+            target_fps=target_fps,
+            max_frames=max_frames,
+            classes=self.read_classes(dataset),
+        )
+        return {
+            "dataset_dir": str(result.dataset_dir),
+            "split": result.split,
+            "frames": result.frames,
+            "image_dir": str(result.image_dir),
+        }
 
     def list_images(self, dataset: str, split: str) -> list[str]:
         image_dir = self._dataset_dir(dataset) / "images" / _normalize_split(split)
@@ -217,6 +367,18 @@ class TrainingWorkspace:
         if not yaml_files:
             return ["license_plate"]
         return _parse_yolo_classes(yaml_files[0])
+
+    def update_classes(self, dataset: str, classes: list[str]) -> dict[str, Any]:
+        cleaned = _normalize_classes(classes)
+        dataset_dir = self._dataset_dir(dataset)
+        dataset_dir.mkdir(parents=True, exist_ok=True)
+        for split in ["train", "val"]:
+            (dataset_dir / "images" / split).mkdir(parents=True, exist_ok=True)
+            (dataset_dir / "labels" / split).mkdir(parents=True, exist_ok=True)
+        yaml_files = sorted(dataset_dir.glob("*.yaml")) + sorted(dataset_dir.glob("*.yml"))
+        yaml_path = yaml_files[0] if yaml_files else dataset_dir / f"{dataset_dir.name}.yaml"
+        yaml_path.write_text(_yolo_yaml_text(dataset_dir, cleaned), encoding="utf-8")
+        return {"dataset": dataset_dir.name, "yaml": str(yaml_path), "classes": cleaned}
 
     def dataset_yaml(self, dataset: str) -> Path:
         dataset_dir = self._dataset_dir(dataset)
@@ -414,6 +576,12 @@ class TrainingUIHandler(BaseHTTPRequestHandler):
                     classes=_classes_from_text(str(data.get("classes", "license_plate"))),
                 )
                 self._send_json(result)
+            elif parsed.path == "/api/dataset/classes":
+                result = self.workspace.update_classes(
+                    dataset=str(data.get("dataset", "")),
+                    classes=_classes_from_text(str(data.get("classes", "license_plate"))),
+                )
+                self._send_json(result)
             elif parsed.path == "/api/dataset/synthetic":
                 result = self.workspace.create_synthetic_dataset(
                     kind=str(data.get("kind", "plate")),
@@ -422,6 +590,40 @@ class TrainingUIHandler(BaseHTTPRequestHandler):
                     val_count=int(data.get("val_count", 20)),
                 )
                 self._send_json(result)
+            elif parsed.path == "/api/ocr/export-crops":
+                result = self.workspace.export_ocr_crops(
+                    source_dataset=str(data.get("dataset", "")),
+                    output_name=str(data.get("output", "plate_ocr")),
+                )
+                self._send_json(result)
+            elif parsed.path == "/api/ocr/train":
+                job = self.workspace.start_ocr_train_job(
+                    dataset=str(data.get("dataset", "")),
+                    epochs=int(data.get("epochs", 10)),
+                    batch=int(data.get("batch", 16)),
+                    learning_rate=float(data.get("lr", 0.001)),
+                    image_width=int(data.get("image_width", 160)),
+                    image_height=int(data.get("image_height", 48)),
+                    device=str(data.get("device", "cpu")),
+                    name=str(data.get("name", "web_plate_ocr")),
+                )
+                self._send_json(job.to_dict())
+            elif parsed.path == "/api/ocr/export":
+                job = self.workspace.start_ocr_export_job(
+                    model=str(data.get("model", "")),
+                    output=str(data.get("output", "") or "") or None,
+                    device=str(data.get("device", "cpu")),
+                    opset=int(data.get("opset", 12)),
+                )
+                self._send_json(job.to_dict())
+            elif parsed.path == "/api/deploy/package":
+                job = self.workspace.start_deploy_package_job(
+                    output=str(data.get("output", "runs/deploy/trafficrules_deploy.zip")),
+                    target=str(data.get("target", "rk3588")),
+                    name=str(data.get("name", "trafficrules_deploy")),
+                    model_paths=dict(data.get("models", {})),
+                )
+                self._send_json(job.to_dict())
             elif parsed.path == "/api/dataset/import-ccpd":
                 max_images_value = data.get("max_images")
                 max_images = int(max_images_value) if max_images_value else None
@@ -448,6 +650,17 @@ class TrainingUIHandler(BaseHTTPRequestHandler):
                     split=str(data.get("split", "train")),
                     recursive=bool(data.get("recursive", True)),
                     limit=limit,
+                )
+                self._send_json(result)
+            elif parsed.path == "/api/extract-video-frames":
+                max_frames_value = data.get("max_frames")
+                max_frames = int(max_frames_value) if max_frames_value else None
+                result = self.workspace.extract_frames_from_video(
+                    input_path=str(data.get("input", "")),
+                    dataset=str(data.get("dataset", "")),
+                    split=str(data.get("split", "train")),
+                    target_fps=float(data.get("fps", 2.0)),
+                    max_frames=max_frames,
                 )
                 self._send_json(result)
             elif parsed.path == "/api/labels/save":
@@ -606,7 +819,7 @@ def _render_app() -> str:
     .guide {
       grid-column: 1 / -1;
       display: grid;
-      grid-template-columns: repeat(5, minmax(120px, 1fr));
+      grid-template-columns: repeat(7, minmax(110px, 1fr));
       gap: 10px;
       padding: 12px;
       background: var(--panel);
@@ -750,8 +963,10 @@ def _render_app() -> str:
       <div class="guide-step"><span class="badge">1</span><div><strong>建数据集</strong>先建空集，或用合成数据试跑。</div></div>
       <div class="guide-step"><span class="badge">2</span><div><strong>放图片</strong>少量上传，大量用目录导入。</div></div>
       <div class="guide-step"><span class="badge">3</span><div><strong>标注</strong>画框或 AI 预标，再人工复核。</div></div>
-      <div class="guide-step"><span class="badge">4</span><div><strong>训练</strong>先小轮次 smoke，确认能跑。</div></div>
-      <div class="guide-step"><span class="badge">5</span><div><strong>导出</strong>导出 ONNX，再转 RKNN 上板。</div></div>
+      <div class="guide-step"><span class="badge">4</span><div><strong>训练检测</strong>先小轮次 smoke，确认能跑。</div></div>
+      <div class="guide-step"><span class="badge">5</span><div><strong>训练 OCR</strong>用裁剪图读出车牌字符。</div></div>
+      <div class="guide-step"><span class="badge">6</span><div><strong>打包</strong>程序、配置、模型放进部署包。</div></div>
+      <div class="guide-step"><span class="badge">7</span><div><strong>上板</strong>部署后做烟测和复核。</div></div>
     </div>
     <aside class="stack">
       <section>
@@ -760,8 +975,20 @@ def _render_app() -> str:
         <div class="datasets" id="datasets"></div>
       </section>
       <section>
+        <h2 class="step-title"><span class="badge">1</span>当前数据集类别</h2>
+        <p class="hint">不同数据集可以有不同类别。这里保存后，“当前要画的类别”和训练 yaml 会一起更新。</p>
+        <label>当前数据集<input id="currentDatasetName" readonly placeholder="尚未选择"></label>
+        <label>要画的类别，逗号或换行分隔<textarea id="currentClasses" rows="4" placeholder="license_plate"></textarea></label>
+        <div class="toolbar">
+          <button onclick="saveCurrentClasses()">保存类别设置</button>
+          <button class="secondary" onclick="setPresetClasses('plate')">车牌</button>
+          <button class="secondary" onclick="setPresetClasses('road')">道路语义</button>
+          <button class="secondary" onclick="setPresetClasses('vehicle')">车辆</button>
+        </div>
+      </section>
+      <section>
         <h2 class="step-title"><span class="badge">1</span>新建数据集</h2>
-        <p class="hint">车牌检测通常只填 `license_plate`；道路语义可以填多个类别，用逗号分隔。</p>
+        <p class="hint">先在这里填好类别再创建；创建后也可以在“当前数据集类别”里继续修改。</p>
         <div class="row">
           <label>数据集名称<input id="newName" value="plate_manual"></label>
           <label>类别列表<input id="newClasses" value="license_plate"></label>
@@ -770,6 +997,7 @@ def _render_app() -> str:
           <button onclick="createDataset()">创建空数据集</button>
           <button class="secondary" onclick="createSynthetic('plate')">生成车牌试跑数据</button>
           <button class="secondary" onclick="createSynthetic('road')">生成道路试跑数据</button>
+          <button class="secondary" onclick="createSynthetic('ocr')">生成 OCR 试跑数据</button>
         </div>
       </section>
       <section>
@@ -806,6 +1034,12 @@ def _render_app() -> str:
           </label>
         </div>
         <button class="secondary" onclick="importImagesDir()">从目录批量导入</button>
+        <label>从视频抽帧<input id="videoPath" placeholder="D:\\dashcam\\drive001.mp4"></label>
+        <div class="row">
+          <label>每秒抽几帧<input id="videoFps" type="number" value="2"></label>
+          <label>最多抽几张<input id="videoMaxFrames" type="number" value="500"></label>
+        </div>
+        <button class="secondary" onclick="extractVideoFrames()">从视频抽帧导入</button>
         <div class="images" id="images"></div>
       </section>
     </aside>
@@ -845,7 +1079,7 @@ def _render_app() -> str:
         </div>
       </div>
       <section>
-        <h2 class="step-title"><span class="badge">4</span>训练模型</h2>
+        <h2 class="step-title"><span class="badge">4</span>训练检测模型</h2>
         <p class="hint">第一次建议 epochs=1 到 5、imgsz=320，确认能跑通后再增加轮数和图片尺寸。</p>
         <div class="row">
           <label>初始模型路径<input id="trainModel" value="yolo11n.pt"></label>
@@ -860,10 +1094,53 @@ def _render_app() -> str:
           <button class="secondary" onclick="startExport()">导出 ONNX 给 RKNN 转换</button>
         </div>
         <label>要导出的 best.pt 路径<input id="exportModel" placeholder="runs/train/web_plate_train/weights/best.pt"></label>
+        <h2 class="step-title"><span class="badge">5</span>OCR 数据与训练</h2>
+        <p class="hint">先选车牌检测数据集导出 OCR 裁剪集；再选 OCR 数据集训练轻量 CTC 模型。</p>
+        <label>OCR 输出数据集名<input id="ocrOutputName" value="plate_ocr"></label>
+        <div class="toolbar">
+          <button class="secondary" onclick="exportOcrCrops()">从当前车牌框导出 OCR 裁剪集</button>
+        </div>
+        <div class="row">
+          <label>OCR 训练任务名<input id="ocrTrainName" value="web_plate_ocr"></label>
+          <label>OCR 训练轮数<input id="ocrEpochs" type="number" value="10"></label>
+          <label>OCR 批大小<input id="ocrBatch" type="number" value="16"></label>
+          <label>OCR 设备<input id="ocrDevice" value="cpu"></label>
+          <label>输入宽度<input id="ocrWidth" type="number" value="160"></label>
+          <label>输入高度<input id="ocrHeight" type="number" value="48"></label>
+          <label>学习率<input id="ocrLr" type="number" value="0.001" step="0.0001"></label>
+          <label>OCR ONNX 输出<input id="ocrExportOutput" placeholder="runs/ocr/web_plate_ocr/best.onnx"></label>
+        </div>
+        <label>要导出的 OCR best.pt 路径<input id="ocrExportModel" placeholder="runs/ocr/web_plate_ocr/best.pt"></label>
+        <div class="toolbar">
+          <button onclick="startOcrTrain()">开始训练当前 OCR 数据集</button>
+          <button class="secondary" onclick="startOcrExport()">导出 OCR ONNX</button>
+        </div>
+        <h2 class="step-title"><span class="badge">6</span>一键部署打包</h2>
+        <p class="hint">训练和导出完成后，把需要部署的模型路径填进来，生成一个包含程序、配置、模型和脚本的 zip。</p>
+        <div class="row">
+          <label>部署包名称<input id="deployName" value="trafficrules_deploy"></label>
+          <label>目标平台
+            <select id="deployTarget">
+              <option value="rk3588">RK3588</option>
+              <option value="raspberry-pi">树莓派</option>
+              <option value="pc">PC</option>
+            </select>
+          </label>
+          <label>输出 zip<input id="deployOutput" value="runs/deploy/trafficrules_deploy.zip"></label>
+          <label>车辆检测模型<input id="deployVehicleModel" placeholder="runs/train/vehicle/weights/best.onnx"></label>
+          <label>车牌检测模型<input id="deployPlateModel" placeholder="runs/train/plate/weights/best.onnx"></label>
+          <label>道路语义模型<input id="deployRoadModel" placeholder="runs/train/road/weights/best.onnx"></label>
+          <label>OCR 模型<input id="deployOcrModel" placeholder="runs/ocr/web_plate_ocr/best_opset12.onnx"></label>
+          <label>OCR 元数据<input id="deployOcrMetadata" placeholder="runs/ocr/web_plate_ocr/best_opset12.json"></label>
+        </div>
+        <div class="toolbar">
+          <button class="secondary" onclick="fillDeployDefaults()">填入当前训练默认路径</button>
+          <button onclick="startDeployPackage()">生成一键部署包</button>
+        </div>
       </section>
       <section>
-        <h2 class="step-title"><span class="badge">5</span>任务日志和结果</h2>
-        <p class="hint">训练、导出、AI 批量预标都会出现在这里；点任务可查看输出路径或错误信息。</p>
+        <h2 class="step-title"><span class="badge">7</span>任务日志和结果</h2>
+        <p class="hint">训练、导出、打包、AI 批量预标都会出现在这里；点任务可查看输出路径或错误信息。</p>
         <div class="jobs" id="jobs"></div>
         <pre id="log"></pre>
       </section>
@@ -911,11 +1188,15 @@ def _render_app() -> str:
         box.appendChild(item);
       });
       if (!currentDataset && state.datasets[0]) selectDataset(state.datasets[0].name);
+      renderDatasetClassEditor();
     }
 
     async function selectDataset(name) {
       currentDataset = name;
       currentImage = "";
+      classes = currentDatasetInfo()?.classes || ["license_plate"];
+      renderClassControls();
+      renderDatasetClassEditor();
       await loadImages();
       renderDatasets();
     }
@@ -943,6 +1224,19 @@ def _render_app() -> str:
       const data = await api(`/api/labels?dataset=${encodeURIComponent(currentDataset)}&split=${split}&file=${encodeURIComponent(name)}`);
       labels = data.labels || [];
       classes = data.classes || ["license_plate"];
+      renderClassControls();
+      renderDatasetClassEditor();
+      image = new Image();
+      image.onload = draw;
+      image.src = `/image?dataset=${encodeURIComponent(currentDataset)}&split=${split}&file=${encodeURIComponent(currentImage)}&t=${Date.now()}`;
+      await loadImages();
+    }
+
+    function currentDatasetInfo() {
+      return state.datasets.find(ds => ds.name === currentDataset);
+    }
+
+    function renderClassControls() {
       const classSelect = document.getElementById("classSelect");
       classSelect.innerHTML = "";
       classes.forEach((name, index) => {
@@ -951,10 +1245,17 @@ def _render_app() -> str:
         option.textContent = name;
         classSelect.appendChild(option);
       });
-      image = new Image();
-      image.onload = draw;
-      image.src = `/image?dataset=${encodeURIComponent(currentDataset)}&split=${split}&file=${encodeURIComponent(currentImage)}&t=${Date.now()}`;
-      await loadImages();
+    }
+
+    function renderDatasetClassEditor() {
+      const currentName = document.getElementById("currentDatasetName");
+      const currentClasses = document.getElementById("currentClasses");
+      if (!currentName || !currentClasses) return;
+      const ds = currentDatasetInfo();
+      currentName.value = currentDataset || "";
+      if (ds && document.activeElement !== currentClasses) {
+        currentClasses.value = (ds.classes || ["license_plate"]).join(", ");
+      }
     }
 
     function draw(tempBox) {
@@ -1037,12 +1338,42 @@ def _render_app() -> str:
       await refresh();
     }
 
+    async function saveCurrentClasses() {
+      if (!currentDataset) return;
+      const result = await api("/api/dataset/classes", {
+        dataset: currentDataset,
+        classes: document.getElementById("currentClasses").value
+      });
+      classes = result.classes || ["license_plate"];
+      renderClassControls();
+      await refresh();
+      if (currentImage) await selectImage(currentImage);
+    }
+
+    function setPresetClasses(kind) {
+      const presets = {
+        plate: "license_plate",
+        vehicle: "vehicle, car, bus, truck, motorcycle",
+        road: "solid_line, stop_line, traffic_light_red, traffic_light_green, bus_lane_mark"
+      };
+      document.getElementById("currentClasses").value = presets[kind] || "license_plate";
+    }
+
     async function createSynthetic(kind) {
       await api("/api/dataset/synthetic", {
         kind,
-        name: kind === "plate" ? "plate_synthetic" : "road_synthetic",
+        name: kind === "plate" ? "plate_synthetic" : kind === "road" ? "road_synthetic" : "plate_ocr_synthetic",
         train_count: 80,
         val_count: 20
+      });
+      await refresh();
+    }
+
+    async function exportOcrCrops() {
+      if (!currentDataset) return;
+      await api("/api/ocr/export-crops", {
+        dataset: currentDataset,
+        output: document.getElementById("ocrOutputName").value || "plate_ocr"
       });
       await refresh();
     }
@@ -1083,6 +1414,19 @@ def _render_app() -> str:
         source: document.getElementById("importImageDir").value,
         limit: Number(document.getElementById("importImageLimit").value || 0) || null,
         recursive: document.getElementById("importRecursive").value === "true"
+      });
+      await loadImages();
+      await refresh();
+    }
+
+    async function extractVideoFrames() {
+      if (!currentDataset) return;
+      await api("/api/extract-video-frames", {
+        dataset: currentDataset,
+        split: document.getElementById("split").value,
+        input: document.getElementById("videoPath").value,
+        fps: Number(document.getElementById("videoFps").value || 2),
+        max_frames: Number(document.getElementById("videoMaxFrames").value || 0) || null
       });
       await loadImages();
       await refresh();
@@ -1171,6 +1515,67 @@ def _render_app() -> str:
       await refresh();
     }
 
+    async function startOcrTrain() {
+      if (!currentDataset) return;
+      await api("/api/ocr/train", {
+        dataset: currentDataset,
+        epochs: Number(document.getElementById("ocrEpochs").value || 10),
+        batch: Number(document.getElementById("ocrBatch").value || 16),
+        lr: Number(document.getElementById("ocrLr").value || 0.001),
+        image_width: Number(document.getElementById("ocrWidth").value || 160),
+        image_height: Number(document.getElementById("ocrHeight").value || 48),
+        device: document.getElementById("ocrDevice").value || "cpu",
+        name: document.getElementById("ocrTrainName").value || "web_plate_ocr"
+      });
+      await refresh();
+    }
+
+    async function startOcrExport() {
+      const defaultModel = `runs/ocr/${document.getElementById("ocrTrainName").value || "web_plate_ocr"}/best.pt`;
+      await api("/api/ocr/export", {
+        model: document.getElementById("ocrExportModel").value || defaultModel,
+        output: document.getElementById("ocrExportOutput").value || "",
+        device: document.getElementById("ocrDevice").value || "cpu",
+        opset: 12
+      });
+      await refresh();
+    }
+
+    async function startDeployPackage() {
+      fillDeployDefaults(false);
+      const models = {
+        vehicle_detector: document.getElementById("deployVehicleModel").value,
+        plate_detector: document.getElementById("deployPlateModel").value,
+        road_semantics: document.getElementById("deployRoadModel").value,
+        plate_ocr: document.getElementById("deployOcrModel").value,
+        plate_ocr_metadata: document.getElementById("deployOcrMetadata").value
+      };
+      Object.keys(models).forEach(key => { if (!models[key]) delete models[key]; });
+      await api("/api/deploy/package", {
+        name: document.getElementById("deployName").value || "trafficrules_deploy",
+        target: document.getElementById("deployTarget").value || "rk3588",
+        output: document.getElementById("deployOutput").value || "runs/deploy/trafficrules_deploy.zip",
+        models
+      });
+      await refresh();
+    }
+
+    function fillDeployDefaults(overwrite = true) {
+      const trainName = document.getElementById("trainName").value || "web_plate_train";
+      const ocrTrainName = document.getElementById("ocrTrainName").value || "web_plate_ocr";
+      const detectorModel = document.getElementById("exportModel").value || `runs/train/${trainName}/weights/best.pt`;
+      const ocrModel = document.getElementById("ocrExportOutput").value || document.getElementById("ocrExportModel").value || `runs/ocr/${ocrTrainName}/best.pt`;
+      const ocrMeta = ocrModel.toLowerCase().endsWith(".onnx") ? ocrModel.replace(/\\.onnx$/i, ".json") : `runs/ocr/${ocrTrainName}/charset.txt`;
+      setIfBlank("deployPlateModel", detectorModel, overwrite);
+      setIfBlank("deployOcrModel", ocrModel, overwrite);
+      setIfBlank("deployOcrMetadata", ocrMeta, overwrite);
+    }
+
+    function setIfBlank(id, value, overwrite) {
+      const input = document.getElementById(id);
+      if (overwrite || !input.value) input.value = value;
+    }
+
     function renderLabelRows() {
       document.getElementById("labelRows").innerHTML = labels.map(label =>
         `<tr><td>${escapeHtml(classes[label.class_id] || label.class_id)}</td><td>${fmt(label.cx)}</td><td>${fmt(label.cy)}</td><td>${fmt(label.w)}</td><td>${fmt(label.h)}</td></tr>`
@@ -1235,8 +1640,19 @@ def _normalize_split(split: str) -> str:
 
 
 def _classes_from_text(value: str) -> list[str]:
-    classes = [item.strip() for item in value.replace("\n", ",").split(",") if item.strip()]
-    return classes or ["license_plate"]
+    return _normalize_classes(value.replace("\n", ",").split(","))
+
+
+def _normalize_classes(classes: list[str] | tuple[str, ...] | Any) -> list[str]:
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in classes:
+        name = str(item).strip()
+        if not name or name in seen:
+            continue
+        normalized.append(name)
+        seen.add(name)
+    return normalized or ["license_plate"]
 
 
 def _decode_data_url(value: str) -> bytes:

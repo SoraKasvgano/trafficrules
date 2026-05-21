@@ -53,6 +53,7 @@ python -m trafficrules.cli train-ui --host 127.0.0.1 --port 8770
 - 新建 YOLO 数据集。
 - 批量上传图片。
 - 从本机目录批量导入图片，适合几千张以上的抽帧数据。
+- 从视频直接抽帧导入数据集。
 - 在浏览器中画车牌框并保存 YOLO 标签。
 - 保存并切换到下一张，适合人工复核流水线。
 - 用 OpenAI 兼容 VLM 接口对当前图片或当前 split 批量预标注。
@@ -136,6 +137,75 @@ names: ['license_plate']
 ```
 
 坐标均为 0-1 归一化。
+
+## Web 工作台类别设置
+
+不同数据集可以使用不同类别。网页里有两个位置：
+
+- 新建数据集时，在“类别列表”里填写初始类别，逗号分隔。
+- 选中已有数据集后，在“当前数据集类别”里修改类别并保存。
+
+保存后会更新该数据集的 YOLO yaml，“当前要画的类别”下拉框也会刷新。
+
+常用示例：
+
+```text
+车牌检测：license_plate
+车辆检测：vehicle, car, bus, truck, motorcycle
+道路语义：solid_line, stop_line, traffic_light_red, traffic_light_green, bus_lane_mark
+```
+
+注意：如果数据集已经有标注，修改类别顺序会影响原有 `class_id` 的含义。建议只追加新类别；如果需要重排类别，先确认旧标签是否要同步调整。
+
+## OCR 数据准备
+
+生成合成 OCR smoke 数据：
+
+```powershell
+$env:PYTHONPATH='src'
+python -m trafficrules.cli dataset create-synthetic-ocr --output datasets/plate_ocr_synthetic --train-count 200 --val-count 50
+```
+
+从 YOLO 车牌检测数据集裁剪 OCR 训练图：
+
+```powershell
+$env:PYTHONPATH='src'
+python -m trafficrules.cli dataset export-ocr-crops --dataset datasets/plate_det --output datasets/plate_ocr
+```
+
+模板 OCR smoke 识别：
+
+```powershell
+$env:PYTHONPATH='src'
+python -m trafficrules.cli plate template --image datasets/plate_ocr_synthetic/images/val/val_00000.jpg
+```
+
+训练轻量 CTC OCR：
+
+```powershell
+$env:PYTHONPATH='src'
+python -m trafficrules.cli train ocr `
+  --dataset datasets/plate_ocr_synthetic `
+  --epochs 20 `
+  --batch 16 `
+  --image-width 144 `
+  --image-height 32 `
+  --device cpu `
+  --project runs/ocr `
+  --name plate_ocr_ctc
+```
+
+导出 OCR ONNX：
+
+```powershell
+$env:PYTHONPATH='src'
+python -m trafficrules.cli export ocr `
+  --model runs/ocr/plate_ocr_ctc/best.pt `
+  --output runs/ocr/plate_ocr_ctc/best_opset12.onnx `
+  --opset 12
+```
+
+完整说明见 `docs/ocr-training.md`。
 
 ## 参考项目怎么用
 

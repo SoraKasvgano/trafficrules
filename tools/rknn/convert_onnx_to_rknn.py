@@ -11,8 +11,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target", default="rk3588", help="目标平台，例如 rk3588。")
     parser.add_argument("--dataset", help="INT8 量化校准集 txt，每行一个图片路径。")
     parser.add_argument("--quantize", action="store_true", help="启用 INT8 量化。")
-    parser.add_argument("--mean", nargs=3, type=float, default=[0, 0, 0], help="输入均值。")
-    parser.add_argument("--std", nargs=3, type=float, default=[255, 255, 255], help="输入标准差。")
+    parser.add_argument(
+        "--mean",
+        nargs="+",
+        type=float,
+        default=[0, 0, 0],
+        help="输入均值，检测模型通常 3 个值；灰度 OCR 可传 1 个值，例如 127.5。",
+    )
+    parser.add_argument(
+        "--std",
+        nargs="+",
+        type=float,
+        default=[255, 255, 255],
+        help="输入标准差，检测模型通常 3 个值；灰度 OCR 可传 1 个值，例如 127.5。",
+    )
     return parser
 
 
@@ -54,4 +66,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

@@ -272,7 +272,7 @@ $env:PYTHONPATH='src'
 .\.venv\Scripts\python -m trafficrules.cli train-ui --host 127.0.0.1 --port 8770
 ```
 
-打开 `http://127.0.0.1:8770/` 后，可以新建数据集、批量上传图片、从本机目录导入抽帧图片、画车牌框、保存并下一张、生成合成 smoke 数据、导入 CCPD、启动训练和导出 ONNX。
+打开 `http://127.0.0.1:8770/` 后，可以新建数据集、批量上传图片、从本机目录导入抽帧图片、直接从视频抽帧、画车牌框、保存并下一张、生成合成 smoke 数据、导入 CCPD、启动训练和导出 ONNX。
 
 训练工作台支持批量上传图片，也支持使用 OpenAI 兼容 VLM 接口进行当前图片或当前 split 的 AI 预标注。默认配置在 `configs/training_ui.json`，可以指向本地 Qwen VL 服务：
 
@@ -398,16 +398,43 @@ $env:PYTHONPATH='src'
 
 ## 训练车牌 OCR
 
-第一版推荐直接参考 LPRNet 路线，因为它轻、输入尺寸小、RKNN 示例成熟。
+第一版已经内置轻量卷积 CTC OCR 训练链路。它不依赖 CUDA 才能推理，训练可在 PC GPU/CPU 完成，部署时导出 ONNX 再转 RKNN。
 
-训练策略：
+本项目已提供 OCR 数据准备工具：
 
-```text
-输入：车牌裁剪图，例如 94x24、160x48
-输出：字符序列
-损失：CTC loss 或 LPRNet 原始解码方式
-部署：ONNX -> RKNN，板端 CTC/贪心解码在 CPU 上做
+```powershell
+$env:PYTHONPATH='src'
+.\.venv\Scripts\python -m trafficrules.cli dataset export-ocr-crops `
+  --dataset datasets/plate_det `
+  --output datasets/plate_ocr
 ```
+
+也可以先生成合成 OCR smoke 数据：
+
+```powershell
+$env:PYTHONPATH='src'
+.\.venv\Scripts\python -m trafficrules.cli dataset create-synthetic-ocr `
+  --output datasets/plate_ocr_synthetic `
+  --train-count 200 `
+  --val-count 50
+```
+
+训练轻量 CTC OCR：
+
+```powershell
+$env:PYTHONPATH='src'
+.\.venv-cu\Scripts\python -m trafficrules.cli train ocr `
+  --dataset datasets/plate_ocr_synthetic `
+  --epochs 20 `
+  --batch 16 `
+  --image-width 144 `
+  --image-height 32 `
+  --device 0 `
+  --project runs\ocr `
+  --name plate_ocr_ctc
+```
+
+CPU 也能训练，把 `--device 0` 改成 `--device cpu` 即可。
 
 OCR 数据量建议：
 
@@ -449,6 +476,19 @@ $env:PYTHONPATH='src'
   --imgsz 640 `
   --device 0
 ```
+
+车牌 OCR：
+
+```powershell
+$env:PYTHONPATH='src'
+.\.venv-cu\Scripts\python -m trafficrules.cli export ocr `
+  --model runs\ocr\plate_ocr_ctc\best.pt `
+  --output runs\ocr\plate_ocr_ctc\best_opset12.onnx `
+  --device cpu `
+  --opset 12
+```
+
+导出的 OCR ONNX 是静态灰度输入，例如 `[1, 1, 32, 144]`，并会生成同名 JSON 保存字符集和预处理配置。
 
 CPU 也能导出：
 
@@ -495,6 +535,17 @@ python tools/rknn/convert_onnx_to_rknn.py \
   --onnx runs/train/plate_yolo11n/weights/best.onnx \
   --output models/plate_yolo11n_rk3588.rknn \
   --target rk3588
+```
+
+OCR 灰度模型转换示例：
+
+```bash
+python tools/rknn/convert_onnx_to_rknn.py \
+  --onnx runs/ocr/plate_ocr_ctc/best_opset12.onnx \
+  --output models/plate_ocr_ctc_rk3588.rknn \
+  --target rk3588 \
+  --mean 127.5 \
+  --std 127.5
 ```
 
 INT8 量化需要校准集：
@@ -552,7 +603,22 @@ python3 tools/rknn/smoke_test_rknn.py \
   --height 640
 ```
 
-这个脚本只检查 `.rknn` 能否加载并输出张量，不负责 YOLO 解码和 NMS。只要这一步失败，就先不要接入主程序，优先处理 RKNN Runtime、`librknnrt.so`、模型输入尺寸或版本兼容问题。
+OCR 灰度模型烟测：
+
+```bash
+python3 tools/rknn/smoke_test_rknn.py \
+  --model models/plate_ocr_ctc_rk3588.rknn \
+  --image datasets/plate_ocr_synthetic/images/val/val_00000.jpg \
+  --width 144 \
+  --height 32 \
+  --channels 1 \
+  --layout nchw \
+  --normalize minus_0.5_div_0.5 \
+  --ctc-decode \
+  --charset runs/ocr/plate_ocr_ctc/charset.txt
+```
+
+这个脚本只检查 `.rknn` 能否加载并输出张量；YOLO 检测模型不负责解码和 NMS，OCR 模型可选做 CTC 贪心解码。只要这一步失败，就先不要接入主程序，优先处理 RKNN Runtime、`librknnrt.so`、模型输入尺寸或版本兼容问题。
 
 ## 接入本项目
 

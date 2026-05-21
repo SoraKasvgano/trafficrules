@@ -31,6 +31,66 @@ class FixedPlateReader:
         return PlateResult(text=self.plate, confidence=self.confidence)
 
 
+class TemplatePlateReader:
+    """基于模板匹配的轻量 OCR smoke 后端。
+
+    该后端只适合本项目合成 OCR 数据和接口联调，不适合真实道路中文车牌。
+    真实部署应使用本项目 CTC OCR 或 LPRNet 等轻量模型并导出 RKNN。
+    """
+
+    def __init__(
+        self,
+        charset: str = "123456789ABCDEFGHJKLMNPRTUVWY",
+        plate_length: int = 6,
+        char_width: int = 24,
+        char_height: int = 32,
+    ) -> None:
+        self.charset = charset
+        self.plate_length = plate_length
+        self.char_width = char_width
+        self.char_height = char_height
+        self._templates: dict[str, Any] | None = None
+
+    def read_plate(self, image: Any) -> PlateResult:
+        try:
+            import cv2
+            import numpy as np
+        except ImportError as exc:
+            raise RuntimeError("模板 OCR 需要 opencv-python 和 numpy。") from exc
+
+        templates = self._templates
+        if templates is None:
+            templates = self._build_templates(cv2, np)
+            self._templates = templates
+
+        gray = _to_gray(cv2, image)
+        binary = _binary_plate(cv2, gray)
+        segments = _split_fixed_segments(cv2, binary, self.plate_length, self.char_width, self.char_height)
+        chars: list[str] = []
+        scores: list[float] = []
+        for segment in segments:
+            char, score = _match_template(segment, templates)
+            chars.append(char)
+            scores.append(score)
+        confidence = sum(scores) / len(scores) if scores else 0.0
+        return PlateResult(text="".join(chars) if chars else "UNKNOWN", confidence=confidence)
+
+    def _build_templates(self, cv2, np) -> dict[str, Any]:
+        templates = {}
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = self.char_height / 34
+        thickness = max(1, round(self.char_height / 22))
+        for char in self.charset:
+            canvas = np.zeros((self.char_height, self.char_width), dtype=np.uint8)
+            (tw, th), baseline = cv2.getTextSize(char, font, font_scale, thickness)
+            x = max(0, (self.char_width - tw) // 2)
+            y = max(th, (self.char_height + th) // 2 - baseline // 2)
+            cv2.putText(canvas, char, (x, y), font, font_scale, 255, thickness, cv2.LINE_AA)
+            _, canvas = cv2.threshold(canvas, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            templates[char] = canvas
+        return templates
+
+
 class HyperLPR3PlateReader:
     """HyperLPR3 可选适配器。
 
@@ -56,6 +116,37 @@ class HyperLPR3PlateReader:
         return PlateResult(text=text, confidence=confidence, bbox_xyxy=bbox)
 
 
+class TorchCtcPlateReader:
+    """自训轻量 CTC OCR 的 PyTorch 推理后端。
+
+    该后端用于 PC/开发板 CPU 侧验证；RK3588 最终部署建议使用导出的 ONNX 转 RKNN。
+    """
+
+    def __init__(self, model_path: str | Path, device: str = "cpu") -> None:
+        self.model_path = Path(model_path)
+        self.device = device
+
+    def read_plate(self, image: Any) -> PlateResult:
+        from .ocr_training import predict_with_torch_ocr
+
+        result = predict_with_torch_ocr(self.model_path, image, device=self.device)
+        return PlateResult(text=result.text, confidence=result.confidence)
+
+
+class OnnxCtcPlateReader:
+    """自训轻量 CTC OCR 的 ONNX Runtime 推理后端。"""
+
+    def __init__(self, model_path: str | Path, metadata_path: str | Path | None = None) -> None:
+        self.model_path = Path(model_path)
+        self.metadata_path = Path(metadata_path) if metadata_path else None
+
+    def read_plate(self, image: Any) -> PlateResult:
+        from .ocr_training import predict_with_onnx_ocr
+
+        result = predict_with_onnx_ocr(self.model_path, image, metadata_path=self.metadata_path)
+        return PlateResult(text=result.text, confidence=result.confidence)
+
+
 def read_plate_from_file(path: str | Path, reader: PlateReader) -> PlateResult:
     import cv2
 
@@ -63,6 +154,26 @@ def read_plate_from_file(path: str | Path, reader: PlateReader) -> PlateResult:
     if image is None:
         raise RuntimeError(f"无法读取图片：{path}")
     return reader.read_plate(image)
+
+
+def read_template_plate_from_file(
+    path: str | Path,
+    charset: str = "123456789ABCDEFGHJKLMNPRTUVWY",
+    plate_length: int = 6,
+) -> PlateResult:
+    return read_plate_from_file(path, TemplatePlateReader(charset=charset, plate_length=plate_length))
+
+
+def read_torch_ctc_plate_from_file(path: str | Path, model_path: str | Path, device: str = "cpu") -> PlateResult:
+    return read_plate_from_file(path, TorchCtcPlateReader(model_path=model_path, device=device))
+
+
+def read_onnx_ctc_plate_from_file(
+    path: str | Path,
+    model_path: str | Path,
+    metadata_path: str | Path | None = None,
+) -> PlateResult:
+    return read_plate_from_file(path, OnnxCtcPlateReader(model_path=model_path, metadata_path=metadata_path))
 
 
 def _hyperlpr_confidence(result: Any) -> float:
@@ -102,3 +213,55 @@ def _is_bbox_like(value: Any) -> bool:
         return len(value) >= 4 and all(isinstance(item, (int, float)) for item in value[:4])
     except Exception:
         return False
+
+
+def _to_gray(cv2, image: Any):
+    if len(image.shape) == 2:
+        return image
+    return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+
+def _binary_plate(cv2, gray):
+    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if binary.mean() > 127:
+        # 背景过亮时取反，让字符成为白色前景。
+        inverted = cv2.bitwise_not(binary)
+        if inverted.mean() < binary.mean():
+            binary = inverted
+    return binary
+
+
+def _split_fixed_segments(cv2, binary, plate_length: int, char_width: int, char_height: int):
+    height, width = binary.shape[:2]
+    segments = []
+    for index in range(plate_length):
+        x1 = int(index * width / plate_length)
+        x2 = int((index + 1) * width / plate_length)
+        segment = binary[:, x1:x2]
+        segment = cv2.resize(segment, (char_width, char_height), interpolation=cv2.INTER_LINEAR)
+        _, segment = cv2.threshold(segment, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        segments.append(segment)
+    return segments
+
+
+def _match_template(segment, templates: dict[str, Any]) -> tuple[str, float]:
+    best_char = ""
+    best_score = -1.0
+    for char, template in templates.items():
+        score = _binary_similarity(segment, template)
+        if score > best_score:
+            best_char = char
+            best_score = score
+    return best_char, max(0.0, min(1.0, best_score))
+
+
+def _binary_similarity(left, right) -> float:
+    import numpy as np
+
+    left_bool = left > 0
+    right_bool = right > 0
+    union = np.logical_or(left_bool, right_bool).sum()
+    if union == 0:
+        return 0.0
+    intersection = np.logical_and(left_bool, right_bool).sum()
+    return float(intersection / union)

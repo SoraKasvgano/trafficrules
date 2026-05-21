@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import unittest
+import tempfile
+from pathlib import Path
 
-from trafficrules.plate import _parse_hyperlpr_result
+from trafficrules.dataset_tools import create_synthetic_ocr_dataset
+from trafficrules.plate import _parse_hyperlpr_result, read_template_plate_from_file
 
 
 class PlateTest(unittest.TestCase):
@@ -23,6 +26,20 @@ class PlateTest(unittest.TestCase):
         self.assertEqual(text, "京A12345")
         self.assertEqual(confidence, 0.88)
         self.assertEqual(bbox, (5.0, 6.0, 7.0, 8.0))
+
+    def test_template_reader_reads_synthetic_ocr_plate(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = create_synthetic_ocr_dataset(
+                output_dir=Path(temp_dir) / "ocr",
+                train_count=1,
+                val_count=1,
+            )
+            relative_path, expected = result.val_manifest.read_text(encoding="utf-8").splitlines()[0].split()
+
+            plate = read_template_plate_from_file(result.dataset_dir / relative_path)
+
+            self.assertEqual(plate.text, expected)
+            self.assertGreaterEqual(plate.confidence, 0.99)
 
 
 if __name__ == "__main__":

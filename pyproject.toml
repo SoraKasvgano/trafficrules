@@ -26,6 +26,13 @@ dev = [
 plate = [
   "hyperlpr3>=0.1.3"
 ]
+ocr = [
+  "opencv-python>=4.9",
+  "numpy>=1.26",
+  "torch>=2.0",
+  "onnx>=1.14",
+  "onnxruntime>=1.16"
+]
 
 [project.scripts]
 trafficrules = "trafficrules.cli:main"
