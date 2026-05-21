@@ -1,0 +1,44 @@
+{
+  "storage": {
+    "events_dir": "events",
+    "clip_seconds_before": 5,
+    "clip_seconds_after": 5,
+    "hash_algorithm": "sha256",
+    "retention_days": 30,
+    "min_free_gb": 10
+  },
+  "video": {
+    "default_fps": 25.0,
+    "preview_width": 960,
+    "codec": "mp4v",
+    "camera_source": 0
+  },
+  "models": {
+    "vehicle_detector": {
+      "name": "todo-yolo-vehicle",
+      "version": "unconfigured",
+      "input_size": [640, 640]
+    },
+    "plate_detector": {
+      "name": "todo-plate-detector",
+      "version": "unconfigured",
+      "input_size": [640, 640]
+    },
+    "plate_ocr": {
+      "name": "todo-plate-ocr",
+      "version": "unconfigured"
+    }
+  },
+  "rules": {
+    "min_behavior_confidence": 0.6,
+    "allow_multiple_violation_codes": true
+  },
+  "privacy": {
+    "local_only": true,
+    "mask_non_target_plates": true
+  },
+  "review": {
+    "host": "127.0.0.1",
+    "port": 8765
+  }
+}

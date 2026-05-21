@@ -1,0 +1,9 @@
+/var/log/trafficrules/*.log {
+    daily
+    rotate 14
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+

@@ -1,0 +1,73 @@
+{
+  "model_versions": {
+    "vehicle_detector": "sample-detector-v0",
+    "plate_ocr": "sample-ocr-v0"
+  },
+  "frames": [
+    {
+      "frame_index": 1,
+      "timestamp_ms": 1000,
+      "detections": [
+        {
+          "label": "car",
+          "confidence": 0.92,
+          "bbox_xyxy": [20, 80, 140, 220],
+          "track_id": 1,
+          "attributes": {
+            "plate": "TEST001",
+            "plate_confidence": 0.89
+          }
+        },
+        {
+          "label": "car",
+          "confidence": 0.91,
+          "bbox_xyxy": [260, 75, 390, 230],
+          "track_id": 2,
+          "attributes": {
+            "plate": "TEST002",
+            "plate_confidence": 0.91
+          }
+        }
+      ]
+    },
+    {
+      "frame_index": 2,
+      "timestamp_ms": 1040,
+      "detections": [
+        {
+          "label": "car",
+          "confidence": 0.93,
+          "bbox_xyxy": [34, 80, 154, 220],
+          "track_id": 1,
+          "attributes": {
+            "plate": "TEST001",
+            "plate_confidence": 0.90,
+            "observations": {
+              "crossed_solid_line": {
+                "active": true,
+                "confidence": 0.82
+              }
+            }
+          }
+        },
+        {
+          "label": "car",
+          "confidence": 0.92,
+          "bbox_xyxy": [250, 75, 380, 230],
+          "track_id": 2,
+          "attributes": {
+            "plate": "TEST002",
+            "plate_confidence": 0.92,
+            "observations": {
+              "unsafe_lane_change": {
+                "active": true,
+                "confidence": 0.76
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
+

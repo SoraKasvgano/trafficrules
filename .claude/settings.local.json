@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(python --version)",
+      "PowerShell(New-Item *)",
+      "PowerShell(.\\\\.venv\\\\Scripts\\\\Activate.ps1; python -c \"from ultralytics import YOLO; model = YOLO\\('yolov8n.pt'\\); print\\('YOLOv8n downloaded successfully'\\); print\\(f'Model path: {model.ckpt_path}'\\)\")"
+    ]
+  }
+}

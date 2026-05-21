@@ -1,0 +1,107 @@
+{
+  "catalog_version": "0.1.0",
+  "source": {
+    "name": "icauto 交通违法代码查询页",
+    "url": "https://www.icauto.com.cn/weizhang/daima/",
+    "cached_at": "2026-05-20",
+    "note": "第三方资料，仅作为候选违法代码说明库，实际使用前必须结合官方或地方权威来源复核。"
+  },
+  "codes": [
+    {
+      "code": "1019",
+      "title": "机动车违反规定使用专用车道的",
+      "points": 0,
+      "fine": null,
+      "behavior_tags": ["dedicated_lane_use"],
+      "source_status": "needs_official_review"
+    },
+    {
+      "code": "1021",
+      "title": "遇前方机动车停车排队等候或者缓慢行驶时，从前方车辆两侧穿插行驶的",
+      "points": 0,
+      "fine": null,
+      "behavior_tags": ["queue_cutting"],
+      "source_status": "needs_official_review"
+    },
+    {
+      "code": "1042",
+      "title": "机动车不按规定车道行驶的",
+      "points": 0,
+      "fine": null,
+      "behavior_tags": ["wrong_lane", "lane_discipline"],
+      "source_status": "needs_official_review"
+    },
+    {
+      "code": "1043",
+      "title": "变更车道时影响正常行驶的机动车的",
+      "points": 0,
+      "fine": null,
+      "behavior_tags": ["unsafe_lane_change"],
+      "source_status": "needs_official_review"
+    },
+    {
+      "code": "1230",
+      "title": "机动车违反禁止标线指示的",
+      "points": 1,
+      "fine": null,
+      "behavior_tags": ["crossing_solid_line", "forbidden_marking"],
+      "source_status": "needs_official_review"
+    },
+    {
+      "code": "1243",
+      "title": "遇前方机动车停车排队等候或者缓慢行驶时，借道超车或者占用对面车道、穿插等候车辆的",
+      "points": 1,
+      "fine": null,
+      "behavior_tags": ["queue_cutting", "opposite_lane_overtake"],
+      "source_status": "needs_official_review"
+    },
+    {
+      "code": "1301",
+      "title": "机动车逆向行驶的",
+      "points": 3,
+      "fine": null,
+      "behavior_tags": ["wrong_way"],
+      "source_status": "needs_official_review"
+    },
+    {
+      "code": "1302",
+      "title": "机动车不按交通信号灯规定通行的",
+      "points": 6,
+      "fine": null,
+      "behavior_tags": ["red_light_crossing", "signal_violation"],
+      "source_status": "needs_official_review"
+    },
+    {
+      "code": "1355",
+      "title": "驾驶机动车在城市快速路上不按规定车道行驶的",
+      "points": 3,
+      "fine": null,
+      "behavior_tags": ["wrong_lane", "urban_expressway_wrong_lane"],
+      "source_status": "needs_official_review"
+    },
+    {
+      "code": "137000",
+      "title": "驾驶机动车在高速公路、城市快速路以外的道路上不按规定车道行驶的",
+      "points": 3,
+      "fine": null,
+      "behavior_tags": ["wrong_lane", "lane_discipline"],
+      "source_status": "needs_official_review"
+    },
+    {
+      "code": "138003",
+      "title": "驾驶机动车违反道路交通信号灯通行的",
+      "points": 6,
+      "fine": null,
+      "behavior_tags": ["red_light_crossing", "signal_violation"],
+      "source_status": "needs_official_review"
+    },
+    {
+      "code": "145100",
+      "title": "遇前方机动车停车排队或者缓慢行驶时，借道超车或者占用对面车道、穿插等候车辆的",
+      "points": 3,
+      "fine": null,
+      "behavior_tags": ["queue_cutting", "opposite_lane_overtake"],
+      "source_status": "needs_official_review"
+    }
+  ]
+}
