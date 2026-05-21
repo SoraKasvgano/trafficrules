@@ -22,7 +22,7 @@
 同时已实现视频环形缓存、视频/摄像头手动触发导出接口、规则引擎、复核 Web 服务、事件导出、存储维护和模型适配器骨架。
 多目标处理按 `track_id` 管理，同一画面里的前车、左车、右车可以分别维护轨迹并独立触发疑似事件。
 
-真实 YOLO、车牌 OCR、车道线和信号灯模型需要你提供模型文件与目标硬件后再做实机联调。
+真实 YOLO 演示链路已经接入；车牌 OCR 目前有 HyperLPR3 作为 PC 侧验证后端。真实自训车牌检测/OCR、车道线、停止线和信号灯模型仍需要基于实际数据训练，再做 RK3588 实机联调。
 
 ## 快速运行
 
@@ -147,6 +147,49 @@ python -m trafficrules.cli dataset create-demo --image samples/bus.jpg --output 
 python -m trafficrules.cli train yolo --data datasets/vehicle_demo/vehicle_demo.yaml --model yolo11n.pt --epochs 1 --imgsz 320 --batch 1 --device cpu
 ```
 
+启动本地训练工作台，可以在浏览器中完成新建数据集、上传图片、画框标注、生成合成 smoke 数据、启动训练和导出 ONNX：
+
+```powershell
+$env:PYTHONPATH='src'
+python -m trafficrules.cli train-ui --host 127.0.0.1 --port 8770
+```
+
+打开：
+
+```text
+http://127.0.0.1:8770/
+```
+
+训练工作台支持一次选择多张图片批量上传；大批量数据更推荐使用“从本机目录导入”，避免浏览器一次性读取太多图片。上传或导入后可以逐张画框保存 YOLO 标签，也可以用“保存并下一张”快速复核。还支持通过 OpenAI 兼容视觉接口做 AI 预标注，默认配置在 `configs/training_ui.json`：
+
+```json
+{
+  "vlm": {
+    "base_url": "http://127.0.0.1:8000/v1",
+    "model": "qwen3.5-vl-4b-instruct",
+    "api_key_env": "OPENAI_API_KEY"
+  }
+}
+```
+
+本地或局域网里的 Qwen VL、InternVL、MiniCPM-V 等只要提供 `/v1/chat/completions` 兼容接口，就可以作为预标注后端。AI 预标注结果应人工复核后再用于正式训练。
+
+生成合成车牌检测数据集并训练 smoke 模型：
+
+```powershell
+$env:PYTHONPATH='src'
+python -m trafficrules.cli dataset create-synthetic-plate --output datasets/plate_synthetic --train-count 80 --val-count 20
+
+python -m trafficrules.cli train yolo --data datasets/plate_synthetic/plate_synthetic.yaml --model yolo11n.pt --epochs 1 --imgsz 320 --batch 1 --device cpu --project runs/train --name plate_synthetic_smoke
+```
+
+导入 CCPD 车牌数据集：
+
+```powershell
+$env:PYTHONPATH='src'
+python -m trafficrules.cli dataset import-ccpd --source D:\datasets\CCPD2019\ccpd_base --output datasets/plate_ccpd --max-images 5000
+```
+
 启动本地复核服务：
 
 ```powershell
@@ -206,7 +249,7 @@ AGENTS.md             仓库协作与工程规则
 
 ## 后续路线
 
-下一步建议优先做视频输入和环形缓存，因为它是“三张图 + 前后 10 秒视频”的基础。之后再接入车辆检测、车牌检测、OCR、多目标跟踪和规则引擎。
+视频输入、环形缓存、前后片段装配、多目标状态、自动触发、规则引擎和事件归档已经完成软件闭环。下一步重点是：用真实车牌和道路语义数据训练模型，导出 ONNX/RKNN，并在 RK3588 实机上验证帧率、温度、NPU 推理和视频写入压力。
 
 硬件上，RK3588 更适合一体化边缘推理；树莓派 5 建议搭配 AI 加速器、NVMe 存储、主动散热和稳定电源。
 

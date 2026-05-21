@@ -39,6 +39,71 @@ $env:PYTHONPATH='src'
 
 完整的 RK3588 可部署训练流程，包括数据采集、标注、ONNX 导出、RKNN 转换、板端烟测和规则引擎设计，见 `docs/rk3588-training-tutorial.md`。
 
+## 本地训练工作台
+
+除了 CLI，本项目也提供面向新手的本地 Web 训练工作台：
+
+```powershell
+$env:PYTHONPATH='src'
+python -m trafficrules.cli train-ui --host 127.0.0.1 --port 8770
+```
+
+打开 `http://127.0.0.1:8770/` 后，可以完成：
+
+- 新建 YOLO 数据集。
+- 批量上传图片。
+- 从本机目录批量导入图片，适合几千张以上的抽帧数据。
+- 在浏览器中画车牌框并保存 YOLO 标签。
+- 保存并切换到下一张，适合人工复核流水线。
+- 用 OpenAI 兼容 VLM 接口对当前图片或当前 split 批量预标注。
+- 生成合成车牌/道路语义 smoke 数据。
+- 导入 CCPD 文件名标注。
+- 启动 YOLO 训练。
+- 导出 ONNX。
+
+合成数据只用于验证训练链路，不代表真实道路精度。真实模型仍应使用行车记录仪视角数据、CCPD 等公开数据和人工复核后的本地数据训练。
+
+### VLM 自动预标注配置
+
+默认配置文件是 `configs/training_ui.json`：
+
+```json
+{
+  "vlm": {
+    "base_url": "http://127.0.0.1:8000/v1",
+    "model": "qwen3.5-vl-4b-instruct",
+    "api_key_env": "OPENAI_API_KEY",
+    "api_key": "",
+    "timeout_seconds": 90,
+    "min_confidence": 0.25
+  }
+}
+```
+
+推荐把密钥放在环境变量，不要写进仓库：
+
+```powershell
+$env:OPENAI_API_KEY='你的本地或云端兼容接口密钥'
+```
+
+兼容接口需要支持：
+
+```text
+POST /v1/chat/completions
+messages[].content 中的 image_url data URL
+```
+
+AI 预标注只负责节省人工画框时间，不能直接当高质量训练集使用。建议流程是：
+
+```text
+批量上传图片
+  -> AI 批量预标注
+  -> 人工逐张复核和修框
+  -> 训练
+  -> 验证误检/漏检
+  -> 回到标注继续补数据
+```
+
 ## 数据要求
 
 车牌检测数据建议使用 YOLO 格式：

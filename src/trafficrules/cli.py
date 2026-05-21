@@ -6,7 +6,12 @@ from pathlib import Path
 from .analysis_replay import run_analysis_replay
 from .benchmark import benchmark_multi_object
 from .config import load_config
-from .dataset_tools import create_vehicle_demo_dataset
+from .dataset_tools import (
+    create_synthetic_plate_dataset,
+    create_synthetic_road_dataset,
+    create_vehicle_demo_dataset,
+    import_ccpd_plate_dataset,
+)
 from .demo_yolo import process_demo_image, process_demo_video
 from .export import export_yolo_model
 from .event_archive import DEFAULT_ASSET_NAMES, EventArchive
@@ -15,6 +20,7 @@ from .pipeline import TrafficRulesPipeline
 from .plate import HyperLPR3PlateReader, read_plate_from_file
 from .review import EventStore, run_review_server
 from .sample_assets import install_ultralytics_demo_assets
+from .training_ui import run_training_ui
 from .video_processor import process_camera_manual_trigger, process_video_file_manual_trigger
 from .violation_catalog import ViolationCatalog
 from .training import train_yolo_detector
@@ -118,6 +124,13 @@ def build_parser() -> argparse.ArgumentParser:
     review_parser.add_argument("--host", help="监听地址，默认读取配置。")
     review_parser.add_argument("--port", type=int, help="监听端口，默认读取配置。")
 
+    train_ui_parser = subparsers.add_parser("train-ui", help="启动本地训练、标注和导出工作台。")
+    train_ui_parser.add_argument("--host", default="127.0.0.1", help="监听地址。")
+    train_ui_parser.add_argument("--port", type=int, default=8770, help="监听端口。")
+    train_ui_parser.add_argument("--datasets-dir", default="datasets", help="数据集目录。")
+    train_ui_parser.add_argument("--runs-dir", default="runs", help="训练输出目录。")
+    train_ui_parser.add_argument("--ui-config", default="configs/training_ui.json", help="训练工作台配置文件。")
+
     maintenance_parser = subparsers.add_parser("maintenance", help="事件归档维护。")
     maintenance_subparsers = maintenance_parser.add_subparsers(dest="maintenance_command", required=True)
     prune_parser = maintenance_subparsers.add_parser("prune", help="按保留天数清理旧事件。")
@@ -138,6 +151,19 @@ def build_parser() -> argparse.ArgumentParser:
     demo_dataset.add_argument("--output", default="datasets/vehicle_demo", help="输出数据集目录。")
     demo_dataset.add_argument("--model", default="yolo11n.pt", help="用于伪标注的 YOLO 模型。")
     demo_dataset.add_argument("--confidence", type=float, default=0.25, help="伪标注检测置信度。")
+    plate_synth = dataset_subparsers.add_parser("create-synthetic-plate", help="生成合成车牌检测数据集。")
+    plate_synth.add_argument("--output", default="datasets/plate_synthetic", help="输出数据集目录。")
+    plate_synth.add_argument("--train-count", type=int, default=80, help="训练图片数量。")
+    plate_synth.add_argument("--val-count", type=int, default=20, help="验证图片数量。")
+    road_synth = dataset_subparsers.add_parser("create-synthetic-road", help="生成合成道路语义检测数据集。")
+    road_synth.add_argument("--output", default="datasets/road_synthetic", help="输出数据集目录。")
+    road_synth.add_argument("--train-count", type=int, default=80, help="训练图片数量。")
+    road_synth.add_argument("--val-count", type=int, default=20, help="验证图片数量。")
+    ccpd_import = dataset_subparsers.add_parser("import-ccpd", help="把 CCPD 文件名标注转换为 YOLO 车牌数据集。")
+    ccpd_import.add_argument("--source", required=True, help="CCPD 图片目录。")
+    ccpd_import.add_argument("--output", default="datasets/plate_ccpd", help="输出数据集目录。")
+    ccpd_import.add_argument("--max-images", type=int, help="最多导入图片数量。")
+    ccpd_import.add_argument("--val-ratio", type=float, default=0.2, help="验证集比例。")
 
     train_parser = subparsers.add_parser("train", help="训练/微调模型。")
     train_subparsers = train_parser.add_subparsers(dest="train_command", required=True)
@@ -195,6 +221,8 @@ def main(argv: list[str] | None = None) -> int:
         return handle_events(args, config)
     if args.command == "review":
         return handle_review(args, config)
+    if args.command == "train-ui":
+        return handle_train_ui(args)
     if args.command == "maintenance":
         return handle_maintenance(args, config)
     if args.command == "benchmark":
@@ -304,6 +332,18 @@ def handle_review(args: argparse.Namespace, config) -> int:
     host = args.host or str(config.review.get("host", "127.0.0.1"))
     port = args.port or int(config.review.get("port", 8765))
     run_review_server(config.storage.events_dir, host=host, port=port)
+    return 0
+
+
+def handle_train_ui(args: argparse.Namespace) -> int:
+    run_training_ui(
+        root=".",
+        host=args.host,
+        port=args.port,
+        datasets_dir=args.datasets_dir,
+        runs_dir=args.runs_dir,
+        ui_config=args.ui_config,
+    )
     return 0
 
 
@@ -419,6 +459,37 @@ def handle_dataset(args: argparse.Namespace) -> int:
         print(f"已生成 demo 数据集：{result.dataset_dir}")
         print(f"数据配置：{result.yaml_path}")
         print(f"标签文件：{result.label_path}")
+        return 0
+    if args.dataset_command == "create-synthetic-plate":
+        result = create_synthetic_plate_dataset(
+            output_dir=args.output,
+            train_count=args.train_count,
+            val_count=args.val_count,
+        )
+        print(f"已生成合成车牌数据集：{result.dataset_dir}")
+        print(f"数据配置：{result.yaml_path}")
+        print(f"训练图片：{result.train_images}，验证图片：{result.val_images}")
+        return 0
+    if args.dataset_command == "create-synthetic-road":
+        result = create_synthetic_road_dataset(
+            output_dir=args.output,
+            train_count=args.train_count,
+            val_count=args.val_count,
+        )
+        print(f"已生成合成道路语义数据集：{result.dataset_dir}")
+        print(f"数据配置：{result.yaml_path}")
+        print(f"训练图片：{result.train_images}，验证图片：{result.val_images}")
+        return 0
+    if args.dataset_command == "import-ccpd":
+        result = import_ccpd_plate_dataset(
+            source_dir=args.source,
+            output_dir=args.output,
+            max_images=args.max_images,
+            val_ratio=args.val_ratio,
+        )
+        print(f"已导入 CCPD 车牌数据集：{result.dataset_dir}")
+        print(f"数据配置：{result.yaml_path}")
+        print(f"训练图片：{result.train_images}，验证图片：{result.val_images}")
         return 0
     return 2
 

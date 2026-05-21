@@ -1,0 +1,11 @@
+{
+  "vlm": {
+    "base_url": "http://127.0.0.1:8000/v1",
+    "model": "qwen3.5-vl-4b-instruct",
+    "api_key_env": "OPENAI_API_KEY",
+    "api_key": "",
+    "timeout_seconds": 90,
+    "min_confidence": 0.25,
+    "prompt": "你是严谨的交通视觉数据标注助手。请只标注图中真实可见、边界清晰的目标。输出必须是 JSON，不要 Markdown，不要解释。"
+  }
+}

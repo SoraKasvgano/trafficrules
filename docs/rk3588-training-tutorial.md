@@ -265,6 +265,51 @@ $env:PYTHONPATH='src'
 .\.venv\Scripts\python -m trafficrules.cli samples install-demo
 ```
 
+也可以启动本地 Web 训练工作台：
+
+```powershell
+$env:PYTHONPATH='src'
+.\.venv\Scripts\python -m trafficrules.cli train-ui --host 127.0.0.1 --port 8770
+```
+
+打开 `http://127.0.0.1:8770/` 后，可以新建数据集、批量上传图片、从本机目录导入抽帧图片、画车牌框、保存并下一张、生成合成 smoke 数据、导入 CCPD、启动训练和导出 ONNX。
+
+训练工作台支持批量上传图片，也支持使用 OpenAI 兼容 VLM 接口进行当前图片或当前 split 的 AI 预标注。默认配置在 `configs/training_ui.json`，可以指向本地 Qwen VL 服务：
+
+```json
+{
+  "vlm": {
+    "base_url": "http://127.0.0.1:8000/v1",
+    "model": "qwen3.5-vl-4b-instruct",
+    "api_key_env": "OPENAI_API_KEY"
+  }
+}
+```
+
+AI 预标注必须经过人工复核后再进入正式训练。
+
+如果只是先验证训练链路：
+
+```powershell
+$env:PYTHONPATH='src'
+.\.venv\Scripts\python -m trafficrules.cli dataset create-synthetic-plate `
+  --output datasets/plate_synthetic `
+  --train-count 80 `
+  --val-count 20
+
+.\.venv\Scripts\python -m trafficrules.cli train yolo `
+  --data datasets/plate_synthetic/plate_synthetic.yaml `
+  --model yolo11n.pt `
+  --epochs 1 `
+  --imgsz 320 `
+  --batch 1 `
+  --device cpu `
+  --project runs/train `
+  --name plate_synthetic_smoke
+```
+
+合成数据只能证明流程，不能代表真实精度。
+
 训练真实车牌检测：
 
 ```powershell
