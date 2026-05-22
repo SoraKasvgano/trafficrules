@@ -27,7 +27,15 @@ from .deployment_package import create_deployment_package
 from .export import export_yolo_model
 from .ocr_training import export_ocr_to_onnx, train_ocr_ctc
 from .training import train_yolo_detector
-from .vlm_annotation import OpenAICompatibleVlmAnnotator, load_vlm_config
+from .vlm_annotation import (
+    DEFAULT_API_KEY_ENV,
+    DEFAULT_BASE_URL,
+    DEFAULT_MIN_CONFIDENCE,
+    DEFAULT_MODEL,
+    DEFAULT_TIMEOUT_SECONDS,
+    OpenAICompatibleVlmAnnotator,
+    load_vlm_config,
+)
 
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -76,6 +84,33 @@ class TrainingWorkspace:
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self.jobs: dict[str, TrainingJob] = {}
         self._lock = threading.Lock()
+
+    def get_vlm_config(self) -> dict[str, Any]:
+        return _vlm_config_to_dict(self.vlm_config, self.ui_config)
+
+    def save_vlm_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw: dict[str, Any] = {}
+        if self.ui_config.exists():
+            raw = json.loads(self.ui_config.read_text(encoding="utf-8"))
+
+        current = raw.get("vlm", raw if isinstance(raw, dict) else {})
+        if not isinstance(current, dict):
+            current = {}
+
+        normalized = {
+            "base_url": _clean_text(payload.get("base_url"), DEFAULT_BASE_URL),
+            "model": _clean_text(payload.get("model"), DEFAULT_MODEL),
+            "api_key": _clean_text(payload.get("api_key"), ""),
+            "api_key_env": _clean_text(payload.get("api_key_env"), DEFAULT_API_KEY_ENV),
+            "timeout_seconds": _clean_int(payload.get("timeout_seconds"), DEFAULT_TIMEOUT_SECONDS),
+            "min_confidence": _clean_float(payload.get("min_confidence"), DEFAULT_MIN_CONFIDENCE),
+            "prompt": _clean_text(payload.get("prompt"), ""),
+        }
+        raw["vlm"] = normalized
+        self.ui_config.parent.mkdir(parents=True, exist_ok=True)
+        self.ui_config.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.vlm_config = load_vlm_config(self.ui_config)
+        return self.get_vlm_config()
 
     def list_datasets(self) -> list[dict[str, Any]]:
         datasets: list[dict[str, Any]] = []
@@ -534,6 +569,38 @@ class TrainingWorkspace:
         return candidate
 
 
+def _vlm_config_to_dict(config, path: str | Path) -> dict[str, Any]:
+    return {
+        "path": str(Path(path)),
+        "base_url": config.base_url,
+        "model": config.model,
+        "api_key": config.api_key,
+        "api_key_env": config.api_key_env,
+        "timeout_seconds": config.timeout_seconds,
+        "min_confidence": config.min_confidence,
+        "prompt": config.prompt,
+    }
+
+
+def _clean_text(value: Any, default: str) -> str:
+    text = str(value).strip() if value is not None else ""
+    return text if text else default
+
+
+def _clean_int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _clean_float(value: Any, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 class TrainingUIHandler(BaseHTTPRequestHandler):
     workspace: TrainingWorkspace
 
@@ -549,6 +616,8 @@ class TrainingUIHandler(BaseHTTPRequestHandler):
                 dataset = params.get("dataset", [""])[0]
                 split = params.get("split", ["train"])[0]
                 self._send_json({"images": self.workspace.list_images(dataset, split)})
+            elif parsed.path == "/api/vlm/config":
+                self._send_json(self.workspace.get_vlm_config())
             elif parsed.path == "/api/labels":
                 dataset = params.get("dataset", [""])[0]
                 split = params.get("split", ["train"])[0]
@@ -576,6 +645,8 @@ class TrainingUIHandler(BaseHTTPRequestHandler):
                     classes=_classes_from_text(str(data.get("classes", "license_plate"))),
                 )
                 self._send_json(result)
+            elif parsed.path == "/api/vlm/config/update":
+                self._send_json(self.workspace.save_vlm_config(dict(data)))
             elif parsed.path == "/api/dataset/classes":
                 result = self.workspace.update_classes(
                     dataset=str(data.get("dataset", "")),
@@ -816,6 +887,57 @@ def _render_app() -> str:
       gap: 16px;
       padding: 16px;
     }
+    .hero {
+      grid-column: 1 / -1;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+      align-items: center;
+      padding: 14px 16px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+    }
+    .hero-title {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+    }
+    .hero-note {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .quicknav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .quicknav a {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      text-decoration: none;
+      color: var(--text);
+      background: #f8fafc;
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .quicknav strong {
+      display: inline-grid;
+      place-items: center;
+      width: 20px;
+      height: 20px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 12px;
+    }
     .guide {
       grid-column: 1 / -1;
       display: grid;
@@ -959,6 +1081,21 @@ def _render_app() -> str:
     <span class="muted" id="summary">加载中</span>
   </header>
   <main>
+    <section class="hero">
+      <div>
+        <p class="hero-title">新手先按 1 到 6 走</p>
+        <p class="hero-note">先选数据集，再放图片和标注，接着训练检测和 OCR，最后一键打包部署。</p>
+      </div>
+      <div class="quicknav">
+        <a href="#step-vlm"><strong>0</strong>大模型配置</a>
+        <a href="#step-select"><strong>1</strong>选数据集</a>
+        <a href="#step-upload"><strong>2</strong>放图片</a>
+        <a href="#step-annotate"><strong>3</strong>画框</a>
+        <a href="#step-train"><strong>4</strong>训练检测</a>
+        <a href="#step-ocr"><strong>5</strong>训练 OCR</a>
+        <a href="#step-deploy"><strong>6</strong>打包部署</a>
+      </div>
+    </section>
     <div class="guide">
       <div class="guide-step"><span class="badge">1</span><div><strong>建数据集</strong>先建空集，或用合成数据试跑。</div></div>
       <div class="guide-step"><span class="badge">2</span><div><strong>放图片</strong>少量上传，大量用目录导入。</div></div>
@@ -968,7 +1105,26 @@ def _render_app() -> str:
       <div class="guide-step"><span class="badge">6</span><div><strong>打包</strong>程序、配置、模型放进部署包。</div></div>
       <div class="guide-step"><span class="badge">7</span><div><strong>上板</strong>部署后做烟测和复核。</div></div>
     </div>
-    <aside class="stack">
+    <section id="step-vlm">
+      <h2 class="step-title"><span class="badge">0</span>大模型配置</h2>
+      <p class="hint">这里直接修改训练工作台使用的 `configs/training_ui.json`，也就是 VLM 预标注的接口地址、模型名和 key。</p>
+      <div class="row">
+        <label>配置文件路径<input id="vlmConfigPath" readonly></label>
+        <label>接口地址 base_url<input id="vlmBaseUrl" placeholder="http://127.0.0.1:8000/v1"></label>
+        <label>模型名 model<input id="vlmModel" placeholder="qwen3.5-vl-4b-instruct"></label>
+        <label>API key<input id="vlmApiKey" type="password" placeholder="可直接填，也可留空使用环境变量"></label>
+        <label>环境变量名 api_key_env<input id="vlmApiKeyEnv" placeholder="OPENAI_API_KEY"></label>
+        <label>超时时间（秒）<input id="vlmTimeout" type="number" value="90"></label>
+        <label>最小置信度<input id="vlmMinConfidence" type="number" value="0.25" step="0.01"></label>
+      </div>
+      <label>预标注提示词 prompt<textarea id="vlmPrompt" rows="3" placeholder="你是严谨的交通视觉数据标注助手。"></textarea></label>
+      <div class="toolbar">
+        <button onclick="saveVlmConfig()">保存大模型配置</button>
+        <button class="secondary" onclick="reloadVlmConfig()">刷新当前配置</button>
+      </div>
+      <p class="hint" id="vlmStatus">当前还没有读取配置。</p>
+    </section>
+    <aside class="stack" id="step-select">
       <section>
         <h2 class="step-title"><span class="badge">1</span>选择数据集</h2>
         <p class="hint">先选一个已有数据集；如果没有，就在下面新建。</p>
@@ -1010,7 +1166,7 @@ def _render_app() -> str:
         </div>
         <button onclick="importCcpd()">开始导入 CCPD</button>
       </section>
-      <section>
+      <section id="step-upload">
         <h2 class="step-title"><span class="badge">2</span>放入训练图片</h2>
         <p class="hint">少量图片用“上传”；抽帧后的大量图片用“导入目录”。先放 train，再放 val。</p>
         <div class="row">
@@ -1043,7 +1199,7 @@ def _render_app() -> str:
         <div class="images" id="images"></div>
       </section>
     </aside>
-    <section class="stack">
+    <section class="stack" id="step-annotate">
       <h2 class="step-title"><span class="badge">3</span>标注与复核</h2>
       <p class="hint">在图片上拖拽画框；AI 预标只是草稿，保存前请人工检查框的位置和类别。</p>
       <div class="workarea">
@@ -1078,7 +1234,7 @@ def _render_app() -> str:
           </table>
         </div>
       </div>
-      <section>
+      <section id="step-train">
         <h2 class="step-title"><span class="badge">4</span>训练检测模型</h2>
         <p class="hint">第一次建议 epochs=1 到 5、imgsz=320，确认能跑通后再增加轮数和图片尺寸。</p>
         <div class="row">
@@ -1094,7 +1250,7 @@ def _render_app() -> str:
           <button class="secondary" onclick="startExport()">导出 ONNX 给 RKNN 转换</button>
         </div>
         <label>要导出的 best.pt 路径<input id="exportModel" placeholder="runs/train/web_plate_train/weights/best.pt"></label>
-        <h2 class="step-title"><span class="badge">5</span>OCR 数据与训练</h2>
+        <h2 class="step-title" id="step-ocr"><span class="badge">5</span>OCR 数据与训练</h2>
         <p class="hint">先选车牌检测数据集导出 OCR 裁剪集；再选 OCR 数据集训练轻量 CTC 模型。</p>
         <label>OCR 输出数据集名<input id="ocrOutputName" value="plate_ocr"></label>
         <div class="toolbar">
@@ -1115,7 +1271,7 @@ def _render_app() -> str:
           <button onclick="startOcrTrain()">开始训练当前 OCR 数据集</button>
           <button class="secondary" onclick="startOcrExport()">导出 OCR ONNX</button>
         </div>
-        <h2 class="step-title"><span class="badge">6</span>一键部署打包</h2>
+        <h2 class="step-title" id="step-deploy"><span class="badge">6</span>一键部署打包</h2>
         <p class="hint">训练和导出完成后，把需要部署的模型路径填进来，生成一个包含程序、配置、模型和脚本的 zip。</p>
         <div class="row">
           <label>部署包名称<input id="deployName" value="trafficrules_deploy"></label>
@@ -1138,7 +1294,7 @@ def _render_app() -> str:
           <button onclick="startDeployPackage()">生成一键部署包</button>
         </div>
       </section>
-      <section>
+      <section id="step-jobs">
         <h2 class="step-title"><span class="badge">7</span>任务日志和结果</h2>
         <p class="hint">训练、导出、打包、AI 批量预标都会出现在这里；点任务可查看输出路径或错误信息。</p>
         <div class="jobs" id="jobs"></div>
@@ -1338,6 +1494,25 @@ def _render_app() -> str:
       await refresh();
     }
 
+    async function reloadVlmConfig(silent = false) {
+      const data = await api("/api/vlm/config");
+      setVlmForm(data);
+      const status = document.getElementById("vlmStatus");
+      if (!silent && status) {
+        status.textContent = `已读取 ${data.path}，接口 ${data.base_url}，模型 ${data.model}`;
+      }
+    }
+
+    async function saveVlmConfig() {
+      const payload = readVlmForm();
+      const data = await api("/api/vlm/config/update", payload);
+      setVlmForm(data);
+      const status = document.getElementById("vlmStatus");
+      if (status) {
+        status.textContent = `已保存到 ${data.path}`;
+      }
+    }
+
     async function saveCurrentClasses() {
       if (!currentDataset) return;
       const result = await api("/api/dataset/classes", {
@@ -1348,6 +1523,39 @@ def _render_app() -> str:
       renderClassControls();
       await refresh();
       if (currentImage) await selectImage(currentImage);
+    }
+
+    function setVlmForm(data) {
+      const setValue = (id, value) => {
+        const element = document.getElementById(id);
+        if (element) {
+          element.value = value ?? "";
+        }
+      };
+      setValue("vlmConfigPath", data.path || "");
+      setValue("vlmBaseUrl", data.base_url || "");
+      setValue("vlmModel", data.model || "");
+      setValue("vlmApiKey", data.api_key || "");
+      setValue("vlmApiKeyEnv", data.api_key_env || "");
+      setValue("vlmTimeout", data.timeout_seconds ?? 90);
+      setValue("vlmMinConfidence", data.min_confidence ?? 0.25);
+      setValue("vlmPrompt", data.prompt || "");
+      const status = document.getElementById("vlmStatus");
+      if (status && !status.textContent) {
+        status.textContent = `当前配置来自 ${data.path || "配置文件"}`;
+      }
+    }
+
+    function readVlmForm() {
+      return {
+        base_url: document.getElementById("vlmBaseUrl").value,
+        model: document.getElementById("vlmModel").value,
+        api_key: document.getElementById("vlmApiKey").value,
+        api_key_env: document.getElementById("vlmApiKeyEnv").value,
+        timeout_seconds: Number(document.getElementById("vlmTimeout").value || 90),
+        min_confidence: Number(document.getElementById("vlmMinConfidence").value || 0.25),
+        prompt: document.getElementById("vlmPrompt").value,
+      };
     }
 
     function setPresetClasses(kind) {

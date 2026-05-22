@@ -57,7 +57,11 @@ def create_deployment_package(
     for directory in [app_root, models_root, scripts_root]:
         directory.mkdir(parents=True, exist_ok=True)
 
-    copied_models = _copy_models(root_path, models_root, model_paths or {})
+    merged_model_paths = {
+        **_model_paths_from_config(root_path, config_path),
+        **(model_paths or {}),
+    }
+    copied_models = _copy_models(root_path, models_root, merged_model_paths)
     _copy_app_files(root_path, app_root, include_docs=include_docs)
     deploy_config = _write_deploy_config(
         root_path=root_path,
@@ -72,7 +76,7 @@ def create_deployment_package(
         copied_models=copied_models,
         deploy_config=deploy_config,
     )
-    _write_scripts(scripts_root, package_name=package_root.name)
+    _write_scripts(package_root, scripts_root, package_name=package_root.name)
     _write_deploy_readme(package_root, target=target)
 
     with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -119,6 +123,21 @@ def _copy_models(root: Path, models_root: Path, model_paths: dict[str, str | Pat
     return copied
 
 
+def _model_paths_from_config(root: Path, config_path: str | Path) -> dict[str, str | Path]:
+    source_config = _resolve_inside(root, config_path)
+    if not source_config.exists():
+        return {}
+    raw = json.loads(source_config.read_text(encoding="utf-8"))
+    model_paths: dict[str, str | Path] = {}
+    models = raw.get("models", {})
+    if not isinstance(models, dict):
+        return model_paths
+    for role, value in models.items():
+        if isinstance(value, dict) and value.get("path"):
+            model_paths[str(role)] = str(value["path"])
+    return model_paths
+
+
 def _write_deploy_config(
     root_path: Path,
     app_root: Path,
@@ -162,8 +181,12 @@ def _write_manifest(
         "target": target,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "entrypoints": {
+            "one_click": "install_and_start.sh",
             "install": "scripts/install_linux.sh",
+            "install_armbian_rk3588": "scripts/install_armbian_rk3588.sh",
+            "auto_camera": "scripts/run_auto_camera.sh",
             "review_ui": "scripts/run_review.sh",
+            "install_systemd": "scripts/install_systemd.sh",
             "rk3588_smoke": "scripts/run_rknn_smoke.sh",
         },
         "config": deploy_config,
@@ -181,7 +204,65 @@ def _write_manifest(
     return manifest
 
 
-def _write_scripts(scripts_root: Path, package_name: str) -> None:
+def _write_scripts(package_root: Path, scripts_root: Path, package_name: str) -> None:
+    one_click = """#!/usr/bin/env bash
+set -euo pipefail
+BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$BASE_DIR"
+echo "trafficrules 一键部署开始。"
+if command -v apt-get >/dev/null 2>&1; then
+  bash scripts/install_armbian_rk3588.sh
+else
+  bash scripts/install_linux.sh
+fi
+SERVICE_NAME="${TRAFFICRULES_SERVICE_NAME:-trafficrules-auto.service}"
+if [[ "$(id -u)" -eq 0 ]]; then
+  bash scripts/install_systemd.sh
+  systemctl restart "$SERVICE_NAME"
+else
+  sudo bash scripts/install_systemd.sh
+  sudo systemctl restart "$SERVICE_NAME"
+fi
+bash scripts/check_runtime.sh || true
+echo "一键部署完成。自动采集服务已启动。"
+echo "查看日志：journalctl -u $SERVICE_NAME -f"
+echo "复核 Web：bash scripts/run_review.sh，然后打开 http://设备IP:8765/"
+"""
+    install_armbian = """#!/usr/bin/env bash
+set -euo pipefail
+BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$BASE_DIR"
+if [[ "$(id -u)" -eq 0 ]]; then
+  SUDO=""
+else
+  SUDO="sudo"
+fi
+if command -v apt-get >/dev/null 2>&1; then
+  $SUDO apt-get update
+  $SUDO apt-get install -y \
+    python3 python3-venv python3-pip \
+    libglib2.0-0 libgl1 libgomp1 libjpeg-dev zlib1g \
+    ffmpeg v4l-utils unzip
+fi
+export TRAFFICRULES_EXTRA="${TRAFFICRULES_EXTRA:-runtime}"
+bash scripts/install_linux.sh
+echo "检查摄像头：v4l2-ctl --list-devices"
+if ls /dev/rknpu* >/dev/null 2>&1; then
+  echo "检测到 RKNPU 设备。"
+else
+  echo "未检测到 /dev/rknpu*，请确认 RKNN 驱动、内核和设备树。"
+fi
+source .venv/bin/activate
+python - <<'PY'
+try:
+    from rknnlite.api import RKNNLite  # noqa: F401
+    print("RKNNLite 可导入。")
+except Exception as exc:
+    print("RKNNLite 尚不可用：", exc)
+    print("请按开发板系统版本安装匹配的 rknn-toolkit-lite2 / rknn runtime wheel。")
+PY
+echo "Armbian/RK3588 基础安装完成。自动采集：bash scripts/run_auto_camera.sh；开机自启：sudo bash scripts/install_systemd.sh"
+"""
     install = """#!/usr/bin/env bash
 set -euo pipefail
 BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -192,7 +273,56 @@ python -m pip install --upgrade pip
 EXTRA="${TRAFFICRULES_EXTRA:-vision}"
 python -m pip install -e "app[$EXTRA]"
 mkdir -p events logs models
-echo "安装完成。运行：scripts/run_review.sh"
+echo "安装完成。自动采集：scripts/run_auto_camera.sh；复核页面：scripts/run_review.sh"
+"""
+    check_runtime = """#!/usr/bin/env bash
+set -euo pipefail
+BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$BASE_DIR"
+source .venv/bin/activate
+python - <<'PY'
+import importlib
+import os
+mods = ["cv2", "numpy"]
+for name in mods:
+    try:
+        module = importlib.import_module(name)
+        print(f"{name}: OK {getattr(module, '__version__', '')}")
+    except Exception as exc:
+        print(f"{name}: FAIL {exc}")
+try:
+    from rknnlite.api import RKNNLite  # noqa: F401
+    print("rknnlite: OK")
+except Exception as exc:
+    print(f"rknnlite: FAIL {exc}")
+print("rknpu devices:", [name for name in os.listdir('/dev') if name.startswith('rknpu')] if os.path.isdir('/dev') else [])
+PY
+"""
+    run_auto_camera = """#!/usr/bin/env bash
+set -euo pipefail
+BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$BASE_DIR"
+source .venv/bin/activate
+export PYTHONPATH="$BASE_DIR/app/src"
+
+ARGS=()
+if [[ -n "${TRAFFICRULES_CAMERA_SOURCE:-}" ]]; then
+  ARGS+=(--source "$TRAFFICRULES_CAMERA_SOURCE")
+fi
+if [[ -n "${TRAFFICRULES_AUTO_DEVICE:-}" ]]; then
+  ARGS+=(--device "$TRAFFICRULES_AUTO_DEVICE")
+fi
+if [[ -n "${TRAFFICRULES_AUTO_MAX_FRAMES:-}" ]]; then
+  ARGS+=(--max-frames "$TRAFFICRULES_AUTO_MAX_FRAMES")
+fi
+if [[ -n "${TRAFFICRULES_EXPECTED_TRAFFIC_VECTOR:-}" ]]; then
+  ARGS+=(--expected-traffic-vector "$TRAFFICRULES_EXPECTED_TRAFFIC_VECTOR")
+fi
+
+exec python -m trafficrules.cli \
+  --config app/configs/deploy.json \
+  --catalog app/data/violation_codes.json \
+  auto-run camera "${ARGS[@]}"
 """
     run_review = """#!/usr/bin/env bash
 set -euo pipefail
@@ -202,6 +332,37 @@ source .venv/bin/activate
 export PYTHONPATH="$BASE_DIR/app/src"
 python -m trafficrules.cli --config app/configs/deploy.json --catalog app/data/violation_codes.json review --host 0.0.0.0 --port "${TRAFFICRULES_REVIEW_PORT:-8765}"
 """
+    systemd_service = """[Unit]
+Description=trafficrules front camera auto evidence recorder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__PACKAGE_DIR__
+Environment=PYTHONUNBUFFERED=1
+Environment=TRAFFICRULES_AUTO_DEVICE=cpu
+ExecStart=__PACKAGE_DIR__/scripts/run_auto_camera.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+"""
+    install_systemd = """#!/usr/bin/env bash
+set -euo pipefail
+BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SERVICE_NAME="${TRAFFICRULES_SERVICE_NAME:-trafficrules-auto.service}"
+SERVICE_PATH="/etc/systemd/system/$SERVICE_NAME"
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "请使用 sudo 运行：sudo bash scripts/install_systemd.sh"
+  exit 1
+fi
+sed "s#__PACKAGE_DIR__#$BASE_DIR#g" "$BASE_DIR/scripts/trafficrules-auto.service" > "$SERVICE_PATH"
+systemctl daemon-reload
+systemctl enable "$SERVICE_NAME"
+echo "已安装并启用 $SERVICE_NAME。启动：sudo systemctl start $SERVICE_NAME；查看日志：journalctl -u $SERVICE_NAME -f"
+"""
     run_smoke = """#!/usr/bin/env bash
 set -euo pipefail
 BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -209,8 +370,14 @@ cd "$BASE_DIR"
 echo "请按实际模型填写参数，例如："
 echo "python3 app/tools/rknn/smoke_test_rknn.py --model models/plate_ocr/model.rknn --image sample.jpg --width 144 --height 32 --channels 1 --layout nchw --normalize minus_0.5_div_0.5 --ctc-decode --charset models/plate_ocr/charset.txt"
 """
+    _write_executable(package_root / "install_and_start.sh", one_click)
+    _write_executable(scripts_root / "install_armbian_rk3588.sh", install_armbian)
     _write_executable(scripts_root / "install_linux.sh", install)
+    _write_executable(scripts_root / "run_auto_camera.sh", run_auto_camera)
     _write_executable(scripts_root / "run_review.sh", run_review)
+    _write_executable(scripts_root / "install_systemd.sh", install_systemd)
+    (scripts_root / "trafficrules-auto.service").write_text(systemd_service, encoding="utf-8", newline="\n")
+    _write_executable(scripts_root / "check_runtime.sh", check_runtime)
     _write_executable(scripts_root / "run_rknn_smoke.sh", run_smoke)
 
 
@@ -224,7 +391,15 @@ def _write_deploy_readme(package_root: Path, target: str) -> None:
 ```bash
 unzip {package_root.name}.zip
 cd {package_root.name}
-bash scripts/install_linux.sh
+bash install_and_start.sh
+```
+
+这个脚本会自动安装依赖、创建 Python 环境、安装开机自启服务并启动自动采集。
+
+如需手动分步排查，Armbian/RK3588 可运行：
+
+```bash
+bash scripts/install_armbian_rk3588.sh
 ```
 
 ## 启动复核 Web
@@ -235,12 +410,33 @@ bash scripts/run_review.sh
 
 默认端口为 `8765`，可用 `TRAFFICRULES_REVIEW_PORT=8780` 修改。
 
+## 启动自动采集
+
+```bash
+bash scripts/run_auto_camera.sh
+```
+
+该脚本会读取 `app/configs/deploy.json` 里的模型路径并启动摄像头自动分析。常用环境变量：
+
+```bash
+TRAFFICRULES_CAMERA_SOURCE=0
+TRAFFICRULES_AUTO_DEVICE=cpu
+TRAFFICRULES_EXPECTED_TRAFFIC_VECTOR=0,1
+```
+
+安装为开机自启：
+
+```bash
+sudo bash scripts/install_systemd.sh
+sudo systemctl start trafficrules-auto.service
+```
+
 ## 目录说明
 
 ```text
 app/             程序源码、配置、违法代码库和文档
 models/          本次选择打包的模型
-scripts/         安装、启动和 RKNN 烟测脚本
+scripts/         安装、自动采集、复核 Web 和 RKNN 烟测脚本
 manifest.json    部署包清单
 events/          运行后生成，本包不会预置真实事件
 ```

@@ -4,6 +4,26 @@
 
 ## CLI 打包
 
+Windows 下推荐直接运行根目录的：
+
+```bat
+Build.bat
+```
+
+默认会生成：
+
+```text
+runs\deploy\trafficrules_rk3588.zip
+```
+
+`Build.bat` 会读取 `configs\default.json` 中 `models.*.path` 配置的模型路径，并自动把这些模型复制进部署包。你也可以传参数：
+
+```bat
+Build.bat runs\deploy\my_rk3588.zip my_rk3588 configs\deploy_rk3588.json data\violation_codes.json
+```
+
+手动 CLI 打包也可以：
+
 ```powershell
 $env:PYTHONPATH='src'
 python -m trafficrules.cli deploy package `
@@ -61,6 +81,7 @@ python -m trafficrules.cli train-ui --host 127.0.0.1 --port 8770
 
 ```text
 trafficrules_rk3588/
+  install_and_start.sh
   app/
     src/
     configs/
@@ -75,14 +96,21 @@ trafficrules_rk3588/
     plate_ocr/
     plate_ocr_metadata/
   scripts/
+    install_armbian_rk3588.sh
     install_linux.sh
+    check_runtime.sh
+    run_auto_camera.sh
     run_review.sh
+    install_systemd.sh
+    trafficrules-auto.service
     run_rknn_smoke.sh
   manifest.json
   README_DEPLOY.md
 ```
 
 `manifest.json` 会记录目标平台、打包时间、模型角色和模型路径。`app/configs/deploy.json` 会把模型路径写入配置，便于后续主程序读取。
+
+仓库里的 `deploy/` 目录是源码模板目录，里面主要是 systemd/logrotate 模板。正常部署不需要复制整个仓库，也不需要单独复制 `deploy/`；只复制 `runs/deploy/*.zip` 这个部署包即可。
 
 ## 板端安装
 
@@ -91,8 +119,19 @@ trafficrules_rk3588/
 ```bash
 unzip trafficrules_rk3588.zip
 cd trafficrules_rk3588
-bash scripts/install_linux.sh
+bash install_and_start.sh
 ```
+
+这是推荐入口。它会自动安装基础依赖、创建 Python 环境、安装 systemd 开机自启服务并启动自动采集。
+
+如果需要手动排错，RK3588 上的 Armbian 可以分步运行：
+
+```bash
+bash scripts/install_armbian_rk3588.sh
+bash scripts/check_runtime.sh
+```
+
+这个脚本会安装常见系统依赖、创建 venv、安装 `trafficrules[runtime]`，并检查 `/dev/rknpu*` 和 RKNNLite 是否可用。RKNNLite 的 wheel 仍需与你的 Armbian/内核/RKNN runtime 版本匹配；如果检查失败，先安装开发板厂商或 Rockchip 对应版本的 `rknn-toolkit-lite2`。
 
 启动本地复核 Web：
 
@@ -100,11 +139,40 @@ bash scripts/install_linux.sh
 bash scripts/run_review.sh
 ```
 
+默认首页是 `/`，会先显示事件摘要和最近事件卡片；事件列表在 `/events`，单条复核详情在 `/event?dir=...`。
+
 默认端口是 `8765`。
+
+启动摄像头自动采集：
+
+```bash
+bash scripts/run_auto_camera.sh
+```
+
+该脚本会读取 `app/configs/deploy.json` 里的模型路径。常用环境变量：
+
+```bash
+TRAFFICRULES_CAMERA_SOURCE=0
+TRAFFICRULES_AUTO_DEVICE=cpu
+TRAFFICRULES_EXPECTED_TRAFFIC_VECTOR=0,1
+```
+
+安装为开机自启：
+
+```bash
+sudo bash scripts/install_systemd.sh
+sudo systemctl start trafficrules-auto.service
+journalctl -u trafficrules-auto.service -f
+```
 
 ## 当前边界
 
 - 部署包已经能打包程序、配置、模型和脚本。
+- 部署包根目录包含 `install_and_start.sh`，这是推荐的一键入口；`scripts/` 下的脚本主要用于排错和高级配置。
+- Armbian/RK3588 部署包包含 `install_armbian_rk3588.sh` 和 `check_runtime.sh`，可完成基础依赖安装与运行时检查。
+- 部署包已经包含 `run_auto_camera.sh` 和 systemd 安装脚本，可启动摄像头自动采集服务。
+- OCR 模型如果配置为 `.rknn`，自动采集会选择 `ctc-rknn` 后端；需要板端安装 RKNNLite。
+- 车辆、车牌、道路语义检测模型如果配置为 `.rknn`，自动采集会选择 RKNN YOLO 检测后端；`models.*.input_size`、`names`、`layout`、`normalize`、`output_format` 会从配置读取。
 - RKNN 模型仍需要先在 x86 Linux/WSL2 的 RKNN-Toolkit2 环境转换，或用 Ultralytics 的 RKNN 导出。
-- 实时主链路接入 RKNN analyzer 后，部署包会继续扩展为“上电自动采集和自动归档”的完整包。
+- 真实板端仍需做 RK3588 烟测，确认 RKNN 输出格式、量化精度、NMS 阈值、帧率、温度和视频写入压力。
 - 自动识别只输出疑似候选，仍需人工复核。

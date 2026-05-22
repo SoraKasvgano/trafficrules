@@ -111,6 +111,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
         params = urllib.parse.parse_qs(parsed.query)
         try:
             if parsed.path == "/":
+                self._send_html(self._render_home(params))
+            elif parsed.path == "/events":
                 self._send_html(self._render_index(params))
             elif parsed.path == "/event":
                 relative_dir = params.get("dir", [""])[0]
@@ -189,6 +191,57 @@ class ReviewHandler(BaseHTTPRequestHandler):
               <thead><tr><th>事件</th><th>时间</th><th>车牌</th><th>状态</th><th>行为</th><th>候选代码</th></tr></thead>
               <tbody>{''.join(rows) or '<tr><td colspan="6">暂无事件</td></tr>'}</tbody>
             </table>
+            """,
+        )
+
+    def _render_home(self, params: dict[str, list[str]]) -> str:
+        date = params.get("date", [""])[0]
+        plate = params.get("plate", [""])[0]
+        records = self.store.list_events(date=date or None, plate=plate or None)
+        recent = records[:6]
+        pending = sum(1 for record in records if str(record.metadata.get("review_status", "")) in {"", "pending"})
+        confirmed = sum(1 for record in records if str(record.metadata.get("review_status", "")) == "confirmed")
+        rejected = sum(1 for record in records if str(record.metadata.get("review_status", "")) == "rejected")
+        cards = "".join(
+            f"<a class='card-link' href='/event?dir={urllib.parse.quote(self.store.relative_event_dir(record.event_dir))}'>"
+            f"<strong>{html.escape(record.metadata.get('event_id', '事件'))}</strong>"
+            f"<span>{html.escape(record.metadata.get('plate', ''))}</span>"
+            f"<small>{html.escape(record.metadata.get('review_status', 'pending'))}</small>"
+            "</a>"
+            for record in recent
+        )
+        return self._page(
+            "复核首页",
+            f"""
+            <section class="hero">
+              <div>
+                <div class="eyebrow">trafficrules 事件复核</div>
+                <h2>先看最新事件，再进详情复核</h2>
+                <p>这个页面专门给部署后的客户端用，先看摘要，再点进单个事件核对车牌、行为和候选违法代码。</p>
+              </div>
+              <div class="hero-actions">
+                <a class="button" href="/events">进入事件列表</a>
+                <a class="button secondary" href="/events?status=pending">只看待复核</a>
+              </div>
+            </section>
+            <section class="stats">
+              <div class="stat"><strong>{len(records)}</strong><span>总事件</span></div>
+              <div class="stat"><strong>{pending}</strong><span>待复核</span></div>
+              <div class="stat"><strong>{confirmed}</strong><span>已确认</span></div>
+              <div class="stat"><strong>{rejected}</strong><span>已驳回</span></div>
+            </section>
+            <section>
+              <h3>最近事件</h3>
+              <div class="cards">{cards or '<p class="empty">暂无事件</p>'}</div>
+            </section>
+            <section>
+              <h3>快速筛选</h3>
+              <form method="get" action="/events" class="filters">
+                <input name="plate" placeholder="输入车牌，例如 粤B12345">
+                <input name="date" placeholder="YYYY-MM-DD">
+                <button type="submit">打开列表</button>
+              </form>
+            </section>
             """,
         )
 
@@ -284,20 +337,53 @@ class ReviewHandler(BaseHTTPRequestHandler):
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{html.escape(title)}</title>
   <style>
-    body {{ font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 24px; color: #17202a; }}
+    :root {{
+      --bg: #f6f7f9;
+      --panel: #ffffff;
+      --line: #d9dee7;
+      --text: #17202a;
+      --muted: #667085;
+      --accent: #1769aa;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{ font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; color: var(--text); background: var(--bg); }}
+    header {{ padding: 16px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }}
+    main {{ padding: 16px 20px 24px; display: grid; gap: 14px; }}
+    section {{ background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }}
     table {{ border-collapse: collapse; width: 100%; }}
-    th, td {{ border-bottom: 1px solid #d7dde5; padding: 8px; text-align: left; vertical-align: top; }}
-    input, select, textarea, button {{ font: inherit; margin: 4px 8px 8px 0; padding: 6px 8px; }}
+    th, td {{ border-bottom: 1px solid var(--line); padding: 8px; text-align: left; vertical-align: top; }}
+    input, select, textarea, button, a.button {{ font: inherit; margin: 4px 8px 8px 0; padding: 8px 10px; }}
+    input, select, textarea {{ border: 1px solid var(--line); border-radius: 6px; background: #fff; }}
     textarea {{ display: block; width: min(900px, 100%); min-height: 90px; }}
-    img, video {{ max-width: min(900px, 100%); border: 1px solid #d7dde5; }}
+    img, video {{ max-width: min(900px, 100%); border: 1px solid var(--line); }}
     figure {{ margin: 16px 0; }}
-    pre {{ overflow: auto; background: #f5f7fa; padding: 12px; }}
-    .filters {{ margin-bottom: 16px; }}
+    pre {{ overflow: auto; background: #111827; color: #d1d5db; padding: 12px; border-radius: 6px; }}
+    .filters {{ margin-bottom: 16px; display: flex; flex-wrap: wrap; gap: 8px; }}
+    .hero {{ display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; align-items: center; }}
+    .hero h2 {{ margin: 0 0 6px; font-size: 20px; }}
+    .hero p {{ margin: 0; color: var(--muted); }}
+    .eyebrow {{ color: var(--accent); font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0; }}
+    .hero-actions {{ display: flex; flex-wrap: wrap; gap: 8px; }}
+    a.button, button {{ display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--accent); border-radius: 6px; background: var(--accent); color: #fff; text-decoration: none; cursor: pointer; }}
+    a.button.secondary, button.secondary {{ background: #fff; color: var(--text); border-color: var(--line); }}
+    .stats {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }}
+    .stat {{ padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: #fbfcfe; }}
+    .stat strong {{ display: block; font-size: 20px; }}
+    .stat span {{ color: var(--muted); font-size: 12px; }}
+    .cards {{ display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }}
+    .card-link {{ display: grid; gap: 4px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: #fbfcfe; color: var(--text); text-decoration: none; }}
+    .card-link strong {{ font-size: 14px; }}
+    .card-link span, .card-link small {{ color: var(--muted); }}
+    .empty {{ color: var(--muted); }}
   </style>
 </head>
 <body>
-  <h1>{html.escape(title)}</h1>
-  {content}
+  <header>
+    <h1>{html.escape(title)}</h1>
+  </header>
+  <main>
+    {content}
+  </main>
 </body>
 </html>"""
 
@@ -311,5 +397,6 @@ def run_review_server(root: str | Path, host: str = "127.0.0.1", port: int = 876
     BoundReviewHandler.store = store
     server = ThreadingHTTPServer((host, port), BoundReviewHandler)
     print(f"复核服务已启动：http://{host}:{port}/")
+    print(f"事件列表：http://{host}:{port}/events")
     print("按 Ctrl+C 停止。")
     server.serve_forever()

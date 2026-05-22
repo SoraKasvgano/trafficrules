@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import tempfile
+import tarfile
 import unittest
+import zipfile
 from pathlib import Path
 
 from trafficrules.dataset_tools import (
@@ -10,6 +12,7 @@ from trafficrules.dataset_tools import (
     create_synthetic_plate_dataset,
     export_ocr_crops_from_yolo_dataset,
     extract_video_frames_to_dataset,
+    import_ccpd_plate_dataset_from_zip,
     parse_ccpd_filename,
 )
 
@@ -94,6 +97,64 @@ class DatasetToolsTest(unittest.TestCase):
             self.assertEqual(result.val_images, 1)
             self.assertTrue((result.dataset_dir / "images" / "train").is_dir())
             self.assertTrue(result.charset_path.read_text(encoding="utf-8").strip())
+
+    def test_import_ccpd_plate_dataset_from_zip(self) -> None:
+        try:
+            import cv2
+            import numpy as np
+        except ImportError as exc:
+            raise unittest.SkipTest("缺少 opencv/numpy，跳过 CCPD zip 导入测试") from exc
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            archive = root / "ccpd.zip"
+            image = np.zeros((80, 120, 3), dtype=np.uint8)
+            ccpd_name = "025-95_113-10&20_80&60-80&60_10&60_10&20_80&20-19_0_22_27_27_33_16-37-15.jpg"
+            image_path = root / ccpd_name
+            cv2.imwrite(str(image_path), image)
+            with zipfile.ZipFile(archive, "w") as zip_file:
+                zip_file.write(image_path, f"CCPD2020/ccpd_green/train/{ccpd_name}")
+
+            result = import_ccpd_plate_dataset_from_zip(
+                archive_path=archive,
+                output_dir=root / "plate_ccpd",
+                max_images=1,
+                val_ratio=0.5,
+            )
+
+            self.assertEqual(result.val_images, 1)
+            self.assertTrue(result.yaml_path.is_file())
+            self.assertEqual(len(list((result.dataset_dir / "images" / "val").glob("*.jpg"))), 1)
+            self.assertIn("粤AY339S", (result.dataset_dir / "ocr_val.txt").read_text(encoding="utf-8"))
+
+    def test_import_ccpd_plate_dataset_from_tar(self) -> None:
+        try:
+            import cv2
+            import numpy as np
+        except ImportError as exc:
+            raise unittest.SkipTest("缺少 opencv/numpy，跳过 CCPD tar 导入测试") from exc
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            archive = root / "ccpd.tar"
+            image = np.zeros((80, 120, 3), dtype=np.uint8)
+            ccpd_name = "025-95_113-10&20_80&60-80&60_10&60_10&20_80&20-19_0_22_27_27_33_16-37-15.jpg"
+            image_path = root / ccpd_name
+            cv2.imwrite(str(image_path), image)
+            with tarfile.open(archive, "w") as tar:
+                tar.add(image_path, arcname=f"CCPD2019/ccpd_base/{ccpd_name}")
+
+            result = import_ccpd_plate_dataset_from_zip(
+                archive_path=archive,
+                output_dir=root / "plate_ccpd",
+                max_images=1,
+                val_ratio=0.5,
+                include_keywords=["ccpd_base"],
+            )
+
+            self.assertEqual(result.val_images, 1)
+            self.assertTrue(result.yaml_path.is_file())
+            self.assertIn("粤AY339S", (result.dataset_dir / "ocr_val.txt").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

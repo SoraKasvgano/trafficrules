@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import json
 from pathlib import Path
 
 from trafficrules.auto_processor import AutoEvidenceProcessor
@@ -73,7 +74,39 @@ class AutoProcessorTest(unittest.TestCase):
             self.assertTrue((event_dir / "meta.json").is_file())
             self.assertTrue((event_dir / "img_trigger.jpg").is_file())
 
+            metadata = json.loads((event_dir / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(metadata["source"]["track"]["track_id"], 1)
+            self.assertEqual(metadata["vehicle_behavior_events"][0]["track_id"], 1)
+            self.assertEqual(metadata["vehicle_behavior_events"][0]["plate"], "TEST001")
+            self.assertEqual(metadata["vehicle_behavior_events"][0]["behavior"]["tag"], "crossing_solid_line")
+            self.assertEqual(
+                {code["code"] for code in metadata["vehicle_behavior_events"][0]["violation_codes"]},
+                {"1230"},
+            )
+
+    def test_auto_processor_accepts_streaming_iterable(self) -> None:
+        catalog = ViolationCatalog.load("data/violation_codes.json")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            processor = AutoEvidenceProcessor(
+                analyzer=FakeAnalyzer(),
+                catalog=catalog,
+                archive=EventArchive(temp_path / "events"),
+                before_seconds=2,
+                after_seconds=2,
+                fps_hint=1,
+                exporter=FakeExporter(temp_path),
+            )
+
+            def stream():
+                for index in range(7):
+                    yield VideoFrame(index=index, timestamp_ms=index * 1000, image=f"frame-{index}")
+
+            result = processor.process_frames(stream())
+
+            self.assertEqual(result.frames, 7)
+            self.assertEqual(len(result.archives), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
-

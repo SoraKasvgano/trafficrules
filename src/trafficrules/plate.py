@@ -147,6 +147,71 @@ class OnnxCtcPlateReader:
         return PlateResult(text=result.text, confidence=result.confidence)
 
 
+class RknnCtcPlateReader:
+    """自训轻量 CTC OCR 的 RKNNLite 推理后端。"""
+
+    def __init__(self, model_path: str | Path, metadata_path: str | Path, runtime: Any | None = None) -> None:
+        self.model_path = Path(model_path)
+        self.metadata_path = Path(metadata_path)
+        self._rknn = runtime
+        self._owns_runtime = runtime is None
+        self._metadata: dict[str, Any] | None = None
+
+    def read_plate(self, image: Any) -> PlateResult:
+        from .ocr_training import ctc_greedy_decode, load_ocr_charset, load_ocr_onnx_metadata, preprocess_ocr_image
+
+        metadata = self._load_metadata(load_ocr_onnx_metadata, load_ocr_charset)
+        array = preprocess_ocr_image(
+            image,
+            image_width=int(metadata["image_width"]),
+            image_height=int(metadata["image_height"]),
+        )
+        outputs = self._runtime().inference(inputs=[array])
+        if not outputs:
+            return PlateResult(text="UNKNOWN", confidence=0.0)
+        text, confidence = ctc_greedy_decode(outputs[0], str(metadata["charset"]), int(metadata.get("blank_index", 0)))
+        return PlateResult(text=text or "UNKNOWN", confidence=confidence)
+
+    def close(self) -> None:
+        if self._rknn is not None and self._owns_runtime:
+            self._rknn.release()
+            self._rknn = None
+
+    def _load_metadata(self, load_json, load_charset) -> dict[str, Any]:
+        if self._metadata is not None:
+            return self._metadata
+        if self.metadata_path.suffix.lower() == ".json":
+            metadata = load_json(self.metadata_path)
+        else:
+            metadata = {
+                "charset": load_charset(self.metadata_path),
+                "blank_index": 0,
+                "image_width": 144,
+                "image_height": 32,
+            }
+        self._metadata = metadata
+        return metadata
+
+    def _runtime(self):
+        if self._rknn is not None:
+            return self._rknn
+        try:
+            from rknnlite.api import RKNNLite
+        except ImportError as exc:
+            raise RuntimeError("未安装 rknn-toolkit-lite2，无法使用 RKNN OCR 后端。") from exc
+
+        rknn = RKNNLite()
+        ret = rknn.load_rknn(str(self.model_path))
+        if ret != 0:
+            raise RuntimeError(f"加载 RKNN OCR 模型失败：{self.model_path}")
+        ret = rknn.init_runtime()
+        if ret != 0:
+            rknn.release()
+            raise RuntimeError("初始化 RKNN OCR runtime 失败")
+        self._rknn = rknn
+        return rknn
+
+
 def read_plate_from_file(path: str | Path, reader: PlateReader) -> PlateResult:
     import cv2
 

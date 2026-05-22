@@ -645,7 +645,7 @@ $env:PYTHONPATH='src'
   --device 0
 ```
 
-板端最终需要增加 RKNN analyzer，把 `.rknn` 输出转换成本项目的 `Detection`：
+板端主链路已经接入 RKNN YOLO analyzer，会把 `.rknn` 输出转换成本项目的 `Detection`：
 
 ```text
 RKNN inference output
@@ -655,7 +655,7 @@ RKNN inference output
   -> AutoEvidenceProcessor
 ```
 
-在 RKNN analyzer 完成前，可以先用 `smoke_test_rknn.py` 验证模型可运行，再用 PC 的 `demo-yolo` 验证归档闭环。
+接入后仍建议先用 `smoke_test_rknn.py` 验证模型可运行，再用 `auto-run video/camera` 在 RK3588 上验证真实归档闭环。不同 RKNN 导出路径的输出张量可能不同，如检测框异常，需要检查 `models.*.output_format`、`input_size`、`names` 和置信度阈值。
 
 ## 疑似违法规则训练与配置
 

@@ -18,20 +18,6 @@ tmp/
 datasets/
 runs/
 
-# 大模型和真实证据文件默认不提交
-models/
-*.pt
-*.onnx
-*.rknn
-*.engine
-
-# 样例媒体可由命令生成，JSON 样例保留提交
-samples/*.jpg
-samples/*.jpeg
-samples/*.png
-samples/*.mp4
-samples/*.avi
-samples/*.mov
 
 # 系统文件
 .DS_Store

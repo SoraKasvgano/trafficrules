@@ -4,8 +4,11 @@ import argparse
 from pathlib import Path
 
 from .analysis_replay import run_analysis_replay
+from .auto_run import AutoRunOptions, run_auto_video
 from .benchmark import benchmark_multi_object
+from .behavior_coverage import check_behavior_catalog_coverage, known_behavior_tags, uncovered_behavior_tags
 from .config import load_config
+from .culane_tools import import_culane_archives, import_culane_dataset
 from .dataset_tools import (
     create_synthetic_plate_dataset,
     create_synthetic_ocr_dataset,
@@ -14,6 +17,7 @@ from .dataset_tools import (
     extract_video_frames_to_dataset,
     export_ocr_crops_from_yolo_dataset,
     import_ccpd_plate_dataset,
+    import_ccpd_plate_dataset_from_zip,
 )
 from .deployment_package import create_deployment_package
 from .demo_yolo import process_demo_image, process_demo_video
@@ -32,8 +36,11 @@ from .plate import (
 from .review import EventStore, run_review_server
 from .sample_assets import install_ultralytics_demo_assets
 from .training_ui import run_training_ui
+from .tt100k_tools import import_tt100k_dataset, summarize_tt100k_categories
+from .tusimple_tools import import_tusimple_lane_dataset
 from .video_processor import process_camera_manual_trigger, process_video_file_manual_trigger
 from .violation_catalog import ViolationCatalog
+from .violation_catalog_tools import build_catalog_from_icauto_html
 from .training import train_yolo_detector
 
 
@@ -49,6 +56,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     catalog_parser = subparsers.add_parser("catalog", help="查看本地违法代码库。")
     catalog_parser.add_argument("--behavior", help="按行为标签筛选候选违法代码。")
+
+    coverage_parser = subparsers.add_parser("behavior-coverage", help="检查行为标签是否能映射到候选违法代码。")
+    coverage_parser.add_argument(
+        "--include-known-labels",
+        action="store_true",
+        help="同时检查已定义但当前规则引擎暂未输出的预留行为标签。",
+    )
+
+    catalog_build_parser = subparsers.add_parser(
+        "catalog-build-icauto",
+        help="从已缓存的 icauto HTML 生成完整候选违法代码库。",
+    )
+    catalog_build_parser.add_argument("--html", default="data/icauto_daima.html", help="已缓存的 icauto HTML 路径。")
+    catalog_build_parser.add_argument(
+        "--output",
+        default="data/violation_codes_full.json",
+        help="输出违法代码库 JSON 路径。",
+    )
 
     simulate_parser = subparsers.add_parser("simulate-event", help="生成一个模拟疑似事件。")
     simulate_parser.add_argument("--plate", required=True, help="车牌号，例如 粤B12345。")
@@ -81,6 +106,61 @@ def build_parser() -> argparse.ArgumentParser:
 
     replay_parser = subparsers.add_parser("replay-analysis", help="回放模型分析 JSON，自动触发并归档事件。")
     replay_parser.add_argument("--input", required=True, help="分析结果 JSON 路径。")
+
+    auto_run_parser = subparsers.add_parser("auto-run", help="使用多模型自动分析视频/摄像头并归档疑似事件。")
+    auto_run_subparsers = auto_run_parser.add_subparsers(dest="auto_run_command", required=True)
+    auto_run_video = auto_run_subparsers.add_parser("video", help="对视频文件运行自动疑似违法识别闭环。")
+    auto_run_video.add_argument("--input", required=True, help="输入视频路径。")
+    auto_run_video.add_argument("--vehicle-model", help="车辆检测 YOLO 模型路径；不填则读取配置 models.vehicle_detector.path。")
+    auto_run_video.add_argument("--road-model", help="道路语义模型路径，例如 CULane/停止线/信号灯模型。")
+    auto_run_video.add_argument("--sign-model", help="交通标志模型路径，例如 TT100K 训练模型。")
+    auto_run_video.add_argument("--plate-model", help="车牌检测模型路径。")
+    auto_run_video.add_argument("--confidence", type=float, default=0.35, help="默认检测置信度。")
+    auto_run_video.add_argument("--road-confidence", type=float, help="道路语义检测置信度。")
+    auto_run_video.add_argument("--sign-confidence", type=float, help="交通标志检测置信度。")
+    auto_run_video.add_argument("--plate-confidence", type=float, help="车牌检测置信度。")
+    auto_run_video.add_argument("--device", help="推理设备，例如 cpu、0。")
+    auto_run_video.add_argument("--max-frames", type=int, help="最多处理帧数；调试时建议先设 300。")
+    auto_run_video.add_argument(
+        "--plate-reader",
+        choices=["none", "unknown", "hyperlpr3", "ctc-onnx", "ctc-torch", "ctc-rknn"],
+        default="unknown",
+        help="车牌 OCR 后端；unknown 只记录 UNKNOWN，适合先验证行为归档。",
+    )
+    auto_run_video.add_argument("--ocr-model", help="CTC OCR 模型路径，支持 .onnx 或 .pt。")
+    auto_run_video.add_argument("--ocr-metadata", help="OCR ONNX 元数据 JSON 或字符集文件。")
+    auto_run_video.add_argument("--ocr-device", default="cpu", help="ctc-torch 的 PyTorch 推理设备。")
+    auto_run_video.add_argument("--ocr-interval-frames", type=int, default=5, help="每隔多少帧尝试一次 OCR。")
+    auto_run_video.add_argument(
+        "--expected-traffic-vector",
+        help="画面中的正常行驶方向向量，例如 0,1；用于逆行候选判断。",
+    )
+    auto_run_camera = auto_run_subparsers.add_parser("camera", help="对摄像头运行自动疑似违法识别闭环。")
+    auto_run_camera.add_argument("--source", help="摄像头编号或 GStreamer 管线，默认读取配置。")
+    auto_run_camera.add_argument("--vehicle-model", help="车辆检测 YOLO 模型路径；不填则读取配置 models.vehicle_detector.path。")
+    auto_run_camera.add_argument("--road-model", help="道路语义模型路径，例如 CULane/停止线/信号灯模型。")
+    auto_run_camera.add_argument("--sign-model", help="交通标志模型路径，例如 TT100K 训练模型。")
+    auto_run_camera.add_argument("--plate-model", help="车牌检测模型路径。")
+    auto_run_camera.add_argument("--confidence", type=float, default=0.35, help="默认检测置信度。")
+    auto_run_camera.add_argument("--road-confidence", type=float, help="道路语义检测置信度。")
+    auto_run_camera.add_argument("--sign-confidence", type=float, help="交通标志检测置信度。")
+    auto_run_camera.add_argument("--plate-confidence", type=float, help="车牌检测置信度。")
+    auto_run_camera.add_argument("--device", help="推理设备，例如 cpu、0。")
+    auto_run_camera.add_argument("--max-frames", type=int, help="最多处理帧数；不传则持续到视频源结束。")
+    auto_run_camera.add_argument(
+        "--plate-reader",
+        choices=["none", "unknown", "hyperlpr3", "ctc-onnx", "ctc-torch", "ctc-rknn"],
+        default="unknown",
+        help="车牌 OCR 后端。",
+    )
+    auto_run_camera.add_argument("--ocr-model", help="CTC OCR 模型路径，支持 .onnx 或 .pt。")
+    auto_run_camera.add_argument("--ocr-metadata", help="OCR ONNX 元数据 JSON 或字符集文件。")
+    auto_run_camera.add_argument("--ocr-device", default="cpu", help="ctc-torch 的 PyTorch 推理设备。")
+    auto_run_camera.add_argument("--ocr-interval-frames", type=int, default=5, help="每隔多少帧尝试一次 OCR。")
+    auto_run_camera.add_argument(
+        "--expected-traffic-vector",
+        help="画面中的正常行驶方向向量，例如 0,1；用于逆行候选判断。",
+    )
 
     demo_parser = subparsers.add_parser("demo-yolo", help="使用真实 YOLO 模型演示自动证据归档。")
     demo_subparsers = demo_parser.add_subparsers(dest="demo_command", required=True)
@@ -175,6 +255,42 @@ def build_parser() -> argparse.ArgumentParser:
     ccpd_import.add_argument("--output", default="datasets/plate_ccpd", help="输出数据集目录。")
     ccpd_import.add_argument("--max-images", type=int, help="最多导入图片数量。")
     ccpd_import.add_argument("--val-ratio", type=float, default=0.2, help="验证集比例。")
+    ccpd_zip_import = dataset_subparsers.add_parser("import-ccpd-zip", help="从 CCPD zip/tar 直接抽样转换为 YOLO 车牌数据集。")
+    ccpd_zip_import.add_argument("--archive", required=True, help="CCPD zip、tar 或 tar.xz 压缩包路径。")
+    ccpd_zip_import.add_argument("--output", default="datasets/plate_ccpd", help="输出数据集目录。")
+    ccpd_zip_import.add_argument("--max-images", type=int, default=2000, help="最多导入图片数量。")
+    ccpd_zip_import.add_argument("--val-ratio", type=float, default=0.2, help="验证集比例。")
+    ccpd_zip_import.add_argument("--seed", type=int, default=2029, help="抽样随机种子。")
+    ccpd_zip_import.add_argument(
+        "--include-keyword",
+        action="append",
+        default=[],
+        help="只导入路径包含该关键词的图片，可重复；例如 ccpd_green/train。",
+    )
+    tusimple_import = dataset_subparsers.add_parser("import-tusimple-lane", help="把 TuSimple Lane 折线标注转换为车道线训练数据。")
+    tusimple_import.add_argument("--source", required=True, help="TuSimple 原始数据目录，包含 label_data_*.json。")
+    tusimple_import.add_argument("--output", default="datasets/tusimple_lane_yolo", help="输出数据集目录。")
+    tusimple_import.add_argument("--max-images", type=int, help="最多导入图片数量。")
+    tusimple_import.add_argument("--val-ratio", type=float, default=0.2, help="验证集比例。")
+    tusimple_import.add_argument("--seed", type=int, default=2030, help="随机种子。")
+    culane_import = dataset_subparsers.add_parser("import-culane", help="把 CULane 折线标注转换为车道线训练数据。")
+    culane_import.add_argument("--source", required=True, help="CULane 原始数据目录，包含 list/*.txt 和 .lines.txt。")
+    culane_import.add_argument("--output", default="datasets/culane_lane_yolo", help="输出数据集目录。")
+    culane_import.add_argument("--max-images", type=int, help="最多导入图片数量。")
+    culane_import.add_argument("--val-ratio", type=float, default=0.2, help="没有 val 列表时的验证集比例。")
+    culane_import.add_argument("--seed", type=int, default=2031, help="随机种子。")
+    culane_import.add_argument("--from-archives", action="store_true", help="直接从 source 下的 CULane tar.gz 抽样导入，避免完整解压。")
+    tt100k_import = dataset_subparsers.add_parser("import-tt100k", help="把 TT100K 交通标志标注转换为 YOLO 数据集。")
+    tt100k_import.add_argument("--archive", required=True, help="TT100K zip 路径，例如 datasets/raw/tt100k_2021.zip。")
+    tt100k_import.add_argument("--output", default="datasets/tt100k_sign_yolo", help="输出数据集目录。")
+    tt100k_import.add_argument("--max-images", type=int, default=3000, help="最多导入图片数量。")
+    tt100k_import.add_argument("--val-ratio", type=float, default=0.2, help="验证集比例。")
+    tt100k_import.add_argument("--seed", type=int, default=2032, help="随机种子。")
+    tt100k_import.add_argument("--min-objects-per-class", type=int, default=20, help="自动保留类别的最低标注数。")
+    tt100k_import.add_argument("--include-category", action="append", default=[], help="只导入指定类别，可重复。")
+    tt100k_summary = dataset_subparsers.add_parser("summarize-tt100k", help="统计 TT100K 交通标志类别频次。")
+    tt100k_summary.add_argument("--archive", required=True, help="TT100K zip 路径。")
+    tt100k_summary.add_argument("--top-k", type=int, default=30, help="显示前 K 个类别。")
     extract_frames = dataset_subparsers.add_parser("extract-frames", help="从视频抽帧到 YOLO 数据集图片目录。")
     extract_frames.add_argument("--input", required=True, help="输入视频路径。")
     extract_frames.add_argument("--output", default="datasets/plate_manual", help="输出数据集目录。")
@@ -287,6 +403,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "catalog":
         return handle_catalog(args, catalog)
+    if args.command == "behavior-coverage":
+        return handle_behavior_coverage(args, catalog)
+    if args.command == "catalog-build-icauto":
+        return handle_catalog_build_icauto(args)
     if args.command == "simulate-event":
         return handle_simulate_event(args, config, catalog)
     if args.command == "process-video":
@@ -295,6 +415,8 @@ def main(argv: list[str] | None = None) -> int:
         return handle_capture_camera(args, config, catalog)
     if args.command == "replay-analysis":
         return handle_replay_analysis(args, config, catalog)
+    if args.command == "auto-run":
+        return handle_auto_run(args, config, catalog)
     if args.command == "demo-yolo":
         return handle_demo_yolo(args, config, catalog)
     if args.command == "samples":
@@ -336,6 +458,34 @@ def handle_catalog(args: argparse.Namespace, catalog: ViolationCatalog) -> int:
 
     for item in catalog.list_codes():
         print(f"{item.code}\t{item.title}\t行为标签：{','.join(item.behavior_tags)}")
+    return 0
+
+
+def handle_catalog_build_icauto(args: argparse.Namespace) -> int:
+    output = build_catalog_from_icauto_html(args.html, args.output)
+    built = ViolationCatalog.load(output)
+    tagged = sum(1 for item in built.entries if item.behavior_tags)
+    print(f"已生成候选违法代码库：{output}")
+    print(f"共 {len(built.entries)} 条代码，其中 {tagged} 条已自动推断行为标签。")
+    print("来源为第三方页面缓存，仅作候选说明；正式使用前仍需官方或地方权威来源复核。")
+    return 0
+
+
+def handle_behavior_coverage(args: argparse.Namespace, catalog: ViolationCatalog) -> int:
+    tags = known_behavior_tags() if args.include_known_labels else None
+    items = check_behavior_catalog_coverage(catalog, tags)
+    for item in items:
+        status = "已覆盖" if item.covered else "未覆盖"
+        codes = ",".join(item.codes[:8]) if item.codes else "-"
+        if len(item.codes) > 8:
+            codes += f",...(+{len(item.codes) - 8})"
+        print(f"{status}\t{item.tag}\t{item.label}\t候选代码数：{item.code_count}\t{codes}")
+
+    missing = uncovered_behavior_tags(items)
+    if missing:
+        print("未覆盖行为标签：" + ",".join(missing))
+        return 1
+    print("全部检查的行为标签都已映射到候选违法代码。")
     return 0
 
 
@@ -456,6 +606,82 @@ def handle_replay_analysis(args: argparse.Namespace, config, catalog: ViolationC
     return 0
 
 
+def handle_auto_run(args: argparse.Namespace, config, catalog: ViolationCatalog) -> int:
+    if args.auto_run_command == "video":
+        source = args.input
+    elif args.auto_run_command == "camera":
+        source = args.source if args.source is not None else config.video.camera_source
+        if isinstance(source, str) and source.isdigit():
+            source = int(source)
+    else:
+        return 2
+
+    result = run_auto_video(
+        AutoRunOptions(
+            source=source,
+            vehicle_model=_model_path_from_args_or_config(args.vehicle_model, config, "vehicle_detector"),
+            road_model=_model_path_from_args_or_config(args.road_model, config, "road_semantics"),
+            sign_model=_model_path_from_args_or_config(args.sign_model, config, "traffic_sign_detector"),
+            plate_model=_model_path_from_args_or_config(args.plate_model, config, "plate_detector"),
+            confidence=args.confidence,
+            road_confidence=args.road_confidence,
+            sign_confidence=args.sign_confidence,
+            plate_confidence=args.plate_confidence,
+            device=args.device,
+            max_frames=args.max_frames,
+            plate_reader=_plate_reader_from_args_or_config(args.plate_reader, config),
+            ocr_model=_model_path_from_args_or_config(args.ocr_model, config, "plate_ocr"),
+            ocr_metadata=_model_path_from_args_or_config(args.ocr_metadata, config, "plate_ocr_metadata"),
+            ocr_device=args.ocr_device,
+            ocr_interval_frames=args.ocr_interval_frames,
+            expected_traffic_vector=_parse_vector(args.expected_traffic_vector),
+            model_configs=_model_configs_from_config(config),
+        ),
+        config=config,
+        catalog=catalog,
+    )
+    print(f"已处理帧数：{result.frames}")
+    print(f"自动触发疑似候选数：{len(result.candidates)}")
+    print(f"已归档事件数：{len(result.archives)}")
+    for archive in result.archives:
+        print(f"事件目录：{archive.event_dir}")
+    if not result.archives:
+        print("没有归档事件。可先降低置信度、增加 max-frames，或确认道路语义模型能输出 solid_line/stop_line/traffic_light_red。")
+    return 0
+
+
+def _model_path_from_args_or_config(value: str | None, config, role: str) -> str | None:
+    if value:
+        return value
+    model_info = config.models.get(role)
+    if isinstance(model_info, dict):
+        path = model_info.get("path")
+        return str(path) if path else None
+    if isinstance(model_info, str) and model_info.strip():
+        return model_info
+    return None
+
+
+def _model_configs_from_config(config) -> dict[str, dict]:
+    return {role: dict(value) for role, value in config.models.items() if isinstance(value, dict)}
+
+
+def _plate_reader_from_args_or_config(value: str, config) -> str:
+    if value != "unknown":
+        return value
+    ocr_model = _model_path_from_args_or_config(None, config, "plate_ocr")
+    if not ocr_model:
+        return value
+    suffix = Path(ocr_model).suffix.lower()
+    if suffix == ".onnx":
+        return "ctc-onnx"
+    if suffix == ".pt":
+        return "ctc-torch"
+    if suffix == ".rknn":
+        return "ctc-rknn"
+    return value
+
+
 def handle_demo_yolo(args: argparse.Namespace, config, catalog: ViolationCatalog) -> int:
     if args.demo_command == "image":
         event_dirs = process_demo_image(
@@ -574,6 +800,65 @@ def handle_dataset(args: argparse.Namespace) -> int:
         print(f"已导入 CCPD 车牌数据集：{result.dataset_dir}")
         print(f"数据配置：{result.yaml_path}")
         print(f"训练图片：{result.train_images}，验证图片：{result.val_images}")
+        return 0
+    if args.dataset_command == "import-ccpd-zip":
+        result = import_ccpd_plate_dataset_from_zip(
+            archive_path=args.archive,
+            output_dir=args.output,
+            max_images=args.max_images,
+            val_ratio=args.val_ratio,
+            seed=args.seed,
+            include_keywords=list(args.include_keyword),
+        )
+        print(f"已从 CCPD 压缩包导入车牌数据集：{result.dataset_dir}")
+        print(f"数据配置：{result.yaml_path}")
+        print(f"训练图片：{result.train_images}，验证图片：{result.val_images}")
+        return 0
+    if args.dataset_command == "import-tusimple-lane":
+        result = import_tusimple_lane_dataset(
+            source_dir=args.source,
+            output_dir=args.output,
+            max_images=args.max_images,
+            val_ratio=args.val_ratio,
+            seed=args.seed,
+        )
+        print(f"已导入 TuSimple Lane 数据集：{result.dataset_dir}")
+        print(f"YOLO 数据配置：{result.yaml_path}")
+        print(f"折线清单：{result.polyline_manifest}")
+        print(f"训练图片：{result.train_images}，验证图片：{result.val_images}，车道线：{result.lanes}")
+        return 0
+    if args.dataset_command == "import-culane":
+        importer = import_culane_archives if args.from_archives else import_culane_dataset
+        result = importer(
+            args.source,
+            output_dir=args.output,
+            max_images=args.max_images,
+            val_ratio=args.val_ratio,
+            seed=args.seed,
+        )
+        print(f"已导入 CULane 数据集：{result.dataset_dir}")
+        print(f"YOLO 数据配置：{result.yaml_path}")
+        print(f"折线清单：{result.polyline_manifest}")
+        print(f"训练图片：{result.train_images}，验证图片：{result.val_images}，车道线：{result.lanes}")
+        return 0
+    if args.dataset_command == "import-tt100k":
+        result = import_tt100k_dataset(
+            archive_path=args.archive,
+            output_dir=args.output,
+            max_images=args.max_images,
+            val_ratio=args.val_ratio,
+            seed=args.seed,
+            min_objects_per_class=args.min_objects_per_class,
+            include_categories=list(args.include_category) or None,
+        )
+        print(f"已导入 TT100K 数据集：{result.dataset_dir}")
+        print(f"YOLO 数据配置：{result.yaml_path}")
+        print(f"类别映射：{result.class_map_path}")
+        print(f"训练图片：{result.train_images}，验证图片：{result.val_images}，目标：{result.objects}，类别：{result.classes}")
+        return 0
+    if args.dataset_command == "summarize-tt100k":
+        for category, count in summarize_tt100k_categories(args.archive, top_k=args.top_k):
+            print(f"{category}\t{count}")
         return 0
     if args.dataset_command == "extract-frames":
         result = extract_video_frames_to_dataset(
@@ -725,6 +1010,15 @@ def _deploy_model_paths_from_args(args: argparse.Namespace) -> dict[str, str | N
         role, path = item.split("=", 1)
         model_paths[role.strip()] = path.strip()
     return {role: path for role, path in model_paths.items() if path}
+
+
+def _parse_vector(raw: str | None) -> tuple[float, float] | None:
+    if raw is None or raw.strip() == "":
+        return None
+    parts = [part.strip() for part in raw.split(",")]
+    if len(parts) != 2:
+        raise ValueError("--expected-traffic-vector 格式必须是 x,y，例如 0,1")
+    return (float(parts[0]), float(parts[1]))
 
 
 def handle_plate(args: argparse.Namespace) -> int:

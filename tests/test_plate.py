@@ -2,10 +2,24 @@ from __future__ import annotations
 
 import unittest
 import tempfile
+import json
 from pathlib import Path
 
 from trafficrules.dataset_tools import create_synthetic_ocr_dataset
-from trafficrules.plate import _parse_hyperlpr_result, read_template_plate_from_file
+from trafficrules.plate import RknnCtcPlateReader, _parse_hyperlpr_result, read_template_plate_from_file
+
+
+class FakeRknnRuntime:
+    def __init__(self, output):
+        self.output = output
+        self.released = False
+
+    def inference(self, inputs):
+        self.last_inputs = inputs
+        return [self.output]
+
+    def release(self):
+        self.released = True
 
 
 class PlateTest(unittest.TestCase):
@@ -40,6 +54,46 @@ class PlateTest(unittest.TestCase):
 
             self.assertEqual(plate.text, expected)
             self.assertGreaterEqual(plate.confidence, 0.99)
+
+    def test_rknn_ctc_reader_decodes_runtime_output(self) -> None:
+        try:
+            import numpy as np
+        except ImportError as exc:
+            raise unittest.SkipTest("缺少 numpy，跳过 RKNN OCR 适配器测试") from exc
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metadata = Path(temp_dir) / "ocr.json"
+            metadata.write_text(
+                json.dumps(
+                    {
+                        "charset": "AB",
+                        "blank_index": 0,
+                        "image_width": 8,
+                        "image_height": 4,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            logits = np.array(
+                [
+                    [
+                        [0.1, 5.0, 0.1],
+                        [0.1, 5.0, 0.1],
+                        [5.0, 0.1, 0.1],
+                        [0.1, 0.1, 5.0],
+                    ]
+                ],
+                dtype=np.float32,
+            )
+            runtime = FakeRknnRuntime(logits)
+            reader = RknnCtcPlateReader("fake.rknn", metadata, runtime=runtime)
+            image = np.zeros((12, 24, 3), dtype=np.uint8)
+
+            plate = reader.read_plate(image)
+
+            self.assertEqual(plate.text, "AB")
+            self.assertGreater(plate.confidence, 0.9)
+            self.assertEqual(runtime.last_inputs[0].shape, (1, 1, 4, 8))
 
 
 if __name__ == "__main__":

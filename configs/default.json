@@ -17,12 +17,44 @@
     "vehicle_detector": {
       "name": "todo-yolo-vehicle",
       "version": "unconfigured",
-      "input_size": [640, 640]
+      "input_size": [640, 640],
+      "layout": "nhwc",
+      "normalize": "none",
+      "output_format": "auto",
+      "box_format": "xywh",
+      "nms_iou": 0.45,
+      "names": ["vehicle"]
     },
     "plate_detector": {
       "name": "todo-plate-detector",
       "version": "unconfigured",
-      "input_size": [640, 640]
+      "input_size": [640, 640],
+      "layout": "nhwc",
+      "normalize": "none",
+      "output_format": "auto",
+      "box_format": "xywh",
+      "nms_iou": 0.45,
+      "names": ["license_plate"]
+    },
+    "road_semantics": {
+      "name": "todo-road-semantics",
+      "version": "unconfigured",
+      "input_size": [640, 640],
+      "layout": "nhwc",
+      "normalize": "none",
+      "output_format": "auto",
+      "box_format": "xywh",
+      "nms_iou": 0.45,
+      "names": [
+        "lane_line",
+        "solid_line",
+        "stop_line",
+        "traffic_light_red",
+        "traffic_light_green",
+        "traffic_light_yellow",
+        "bus_lane_mark",
+        "arrow_mark"
+      ]
     },
     "plate_ocr": {
       "name": "todo-plate-ocr",

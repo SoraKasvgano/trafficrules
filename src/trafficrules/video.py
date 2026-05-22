@@ -123,7 +123,7 @@ class OpenCVClipExporter:
         self._write_video(raw_path, [frame.image for frame in clip.frames])
         self._write_video(
             annotated_path,
-            [self._annotate(frame.image.copy(), plate, behavior_tags, frame.timestamp_ms) for frame in clip.frames],
+            [self._annotate_frame(frame, plate, behavior_tags) for frame in clip.frames],
             preview=True,
         )
 
@@ -159,10 +159,32 @@ class OpenCVClipExporter:
         target_size = (self.preview_width, max(1, int(height * ratio)))
         return self.cv2.resize(image, target_size)
 
-    def _annotate(self, image: Any, plate: str, behavior_tags: list[str], timestamp_ms: int) -> Any:
+    def _annotate_frame(self, frame: VideoFrame, plate: str, behavior_tags: list[str]) -> Any:
+        image = frame.image.copy()
+        timestamp_ms = frame.timestamp_ms
         text = f"{plate} | {','.join(behavior_tags)} | {timestamp_ms / 1000:.1f}s"
         self.cv2.rectangle(image, (0, 0), (min(image.shape[1], 1200), 42), (0, 0, 0), -1)
         self.cv2.putText(image, text, (12, 28), self.cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 255), 2)
+        # 人工复核时最怕多车混淆；这里把每帧 track_id、类别和车牌一起画出来。
+        analysis = frame.analysis
+        if analysis is None:
+            return image
+        for detection in getattr(analysis, "detections", []):
+            x1, y1, x2, y2 = [int(round(value)) for value in detection.bbox_xyxy]
+            color = (0, 180, 255) if detection.label.lower() in {"car", "truck", "bus", "van", "vehicle"} else (80, 220, 80)
+            self.cv2.rectangle(image, (x1, y1), (x2, y2), color, 2)
+            track = f"#{detection.track_id}" if detection.track_id is not None else "#?"
+            det_plate = detection.attributes.get("plate") or ""
+            label = f"{track} {detection.label} {detection.confidence:.2f} {det_plate}".strip()
+            self.cv2.putText(
+                image,
+                label,
+                (max(0, x1), max(18, y1 - 6)),
+                self.cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                color,
+                2,
+            )
         return image
 
 

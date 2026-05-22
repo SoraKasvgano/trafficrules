@@ -17,7 +17,17 @@ class DeploymentPackageTest(unittest.TestCase):
             (root / "src" / "trafficrules" / "__init__.py").write_text("", encoding="utf-8")
             (root / "configs").mkdir()
             (root / "configs" / "default.json").write_text(
-                json.dumps({"models": {"plate_detector": {"name": "old"}}}, ensure_ascii=False),
+                json.dumps(
+                    {
+                        "models": {
+                            "plate_detector": {
+                                "name": "old",
+                                "path": "models/plate.onnx",
+                            }
+                        }
+                    },
+                    ensure_ascii=False,
+                ),
                 encoding="utf-8",
             )
             (root / "data").mkdir()
@@ -34,7 +44,6 @@ class DeploymentPackageTest(unittest.TestCase):
                 target="rk3588",
                 package_name="pkg",
                 model_paths={
-                    "plate_detector": "models/plate.onnx",
                     "plate_ocr_metadata": "models/ocr.json",
                 },
             )
@@ -44,11 +53,24 @@ class DeploymentPackageTest(unittest.TestCase):
             with zipfile.ZipFile(result.output) as archive:
                 names = set(archive.namelist())
                 self.assertIn("pkg/manifest.json", names)
+                self.assertIn("pkg/install_and_start.sh", names)
                 self.assertIn("pkg/app/configs/deploy.json", names)
                 self.assertIn("pkg/models/plate_detector/plate.onnx", names)
+                self.assertIn("pkg/scripts/install_armbian_rk3588.sh", names)
                 self.assertIn("pkg/scripts/install_linux.sh", names)
+                self.assertIn("pkg/scripts/check_runtime.sh", names)
+                self.assertIn("pkg/scripts/run_auto_camera.sh", names)
+                self.assertIn("pkg/scripts/install_systemd.sh", names)
+                self.assertIn("pkg/scripts/trafficrules-auto.service", names)
                 deploy_config = json.loads(archive.read("pkg/app/configs/deploy.json").decode("utf-8"))
                 self.assertEqual(deploy_config["models"]["plate_detector"]["path"], "models/plate_detector/plate.onnx")
+                manifest = json.loads(archive.read("pkg/manifest.json").decode("utf-8"))
+                self.assertEqual(manifest["entrypoints"]["one_click"], "install_and_start.sh")
+                self.assertEqual(manifest["entrypoints"]["auto_camera"], "scripts/run_auto_camera.sh")
+                self.assertEqual(
+                    manifest["entrypoints"]["install_armbian_rk3588"],
+                    "scripts/install_armbian_rk3588.sh",
+                )
 
     def test_package_rejects_paths_outside_root(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

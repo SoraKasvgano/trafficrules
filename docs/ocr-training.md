@@ -17,7 +17,7 @@ OCR 已经从“数据准备”推进到“轻量深度模型可训练、可导�
 
 - 用真实车牌数据训练可用模型。
 - 将 OCR ONNX 转成 RKNN，并在 RK3588 板端实测。
-- 把车牌检测 RKNN + OCR RKNN 接入实时主链路。
+- OCR RKNN 后端已经接入程序，可通过 `--plate-reader ctc-rknn` 或配置中的 `.rknn` OCR 模型自动选择；板端模型转换和烟测仍需在 RK3588 上完成。
 
 ## OCR 数据格式
 

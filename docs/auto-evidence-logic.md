@@ -183,3 +183,22 @@ OCR 数据工具
 5. 增加车牌裁剪导出工具，生成 OCR 训练清单。
 6. 将 OCR ONNX 转为 RKNN，并做板端 CTC 解码烟测。
 7. 在 RK3588 上接入车牌检测 RKNN + OCR RKNN。
+
+## 道路语义检测接入状态
+
+当前 `RoadSceneObserver` 已支持两种道路事实来源：
+
+- 人工/配置给定的 `RoadScene`：适合固定摄像头或调试。
+- 模型检测输出的动态道路语义：`lane_line`、`solid_line`、`stop_line`、`traffic_light_red`、`traffic_sign*`。
+
+处理方式：
+
+```text
+YOLO/RKNN 道路语义检测框
+  -> RoadSceneObserver 更新 solid_lines / stop_lines / red_light_active / traffic_signs
+  -> 同一帧车辆检测框由 tracker 分配 track_id
+  -> 车辆底部中心点轨迹与 RoadScene 几何事实计算 crossing_solid_line / red_light_crossing / wrong_way
+  -> MultiVehicleEventManager 按 track_id 生成 VehicleEventCandidate
+```
+
+新增 `CompositeFrameAnalyzer` 可把车辆模型、车牌模型、道路语义模型、交通标志模型的检测结果合并成同一帧 `FrameAnalysis`，后续只需把真实 ONNX/RKNN 分析器接入组合分析器即可。

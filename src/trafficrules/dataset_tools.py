@@ -3,6 +3,8 @@ from __future__ import annotations
 import random
 import shutil
 import json
+import tarfile
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -349,6 +351,207 @@ def import_ccpd_plate_dataset(
             val_count += 1
 
     yaml_path = _write_yolo_yaml(output, "plate_ccpd.yaml", ["license_plate"])
+    return YoloDatasetResult(output, yaml_path, train_count, val_count)
+
+
+def import_ccpd_plate_dataset_from_zip(
+    archive_path: str | Path,
+    output_dir: str | Path = "datasets/plate_ccpd",
+    max_images: int | None = None,
+    val_ratio: float = 0.2,
+    seed: int = 2029,
+    include_keywords: list[str] | None = None,
+) -> YoloDatasetResult:
+    """从 CCPD zip/tar 压缩包直接抽样生成 YOLO 车牌检测数据集。
+
+    这样可以避免先把 CCPD 全量解压到磁盘。车牌框和车牌文字仍从
+    CCPD 文件名中解析，同时生成 `ocr_train.txt` 和 `ocr_val.txt`。
+    """
+
+    archive = Path(archive_path)
+    if archive.suffix.lower() == ".zip":
+        return _import_ccpd_from_zip(
+            archive=archive,
+            output_dir=output_dir,
+            max_images=max_images,
+            val_ratio=val_ratio,
+            seed=seed,
+            include_keywords=include_keywords,
+        )
+    return _import_ccpd_from_tar(
+        archive=archive,
+        output_dir=output_dir,
+        max_images=max_images,
+        val_ratio=val_ratio,
+        include_keywords=include_keywords,
+    )
+
+
+def _import_ccpd_from_zip(
+    archive: Path,
+    output_dir: str | Path,
+    max_images: int | None,
+    val_ratio: float,
+    seed: int,
+    include_keywords: list[str] | None,
+) -> YoloDatasetResult:
+    """从可随机访问的 zip 中抽样导入 CCPD。"""
+
+    if not 0 < val_ratio < 1:
+        raise ValueError("val_ratio 必须在 0 到 1 之间")
+
+    output = Path(output_dir)
+    _prepare_yolo_dirs(output)
+    keywords = [item for item in include_keywords or [] if item]
+
+    with zipfile.ZipFile(archive) as zip_file:
+        infos = [
+            info
+            for info in zip_file.infolist()
+            if not info.is_dir()
+            and Path(info.filename).suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"}
+            and parse_ccpd_filename(Path(info.filename).name) is not None
+            and _matches_keywords(info.filename, keywords)
+        ]
+        if not infos:
+            raise RuntimeError(f"没有在 CCPD 压缩包中找到可解析图片：{archive}")
+        rng = random.Random(seed)
+        rng.shuffle(infos)
+        if max_images is not None:
+            infos = infos[:max_images]
+
+        train_count = 0
+        val_count = 0
+        val_count_target = max(1, round(len(infos) * val_ratio))
+        for index, info in enumerate(infos):
+            annotation = parse_ccpd_filename(Path(info.filename).name)
+            if annotation is None:
+                continue
+            split = "val" if index < val_count_target else "train"
+            source_name = Path(info.filename).name
+            target_stem = f"{Path(source_name).stem}_{index:06d}"
+            target_image = output / "images" / split / f"{target_stem}{Path(source_name).suffix.lower()}"
+            target_label = output / "labels" / split / f"{target_stem}.txt"
+
+            with zip_file.open(info) as source, target_image.open("wb") as target:
+                shutil.copyfileobj(source, target)
+
+            width, height = _read_image_size(target_image)
+            target_label.write_text(_bbox_to_yolo_label(annotation["bbox"], width=width, height=height), encoding="utf-8")
+            with (output / f"ocr_{split}.txt").open("a", encoding="utf-8") as file:
+                file.write(f"images/{split}/{target_image.name} {annotation['plate']}\n")
+
+            if split == "train":
+                train_count += 1
+            else:
+                val_count += 1
+
+    yaml_path = _write_yolo_yaml(output, "plate_ccpd.yaml", ["license_plate"])
+    (output / "source.json").write_text(
+        json.dumps(
+            {
+                "type": "ccpd_zip_sample",
+                "archive": str(archive),
+                "max_images": max_images,
+                "val_ratio": val_ratio,
+                "seed": seed,
+                "include_keywords": keywords,
+                "train_images": train_count,
+                "val_images": val_count,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return YoloDatasetResult(output, yaml_path, train_count, val_count)
+
+
+def _import_ccpd_from_tar(
+    archive: Path,
+    output_dir: str | Path,
+    max_images: int | None,
+    val_ratio: float,
+    include_keywords: list[str] | None,
+) -> YoloDatasetResult:
+    """从 tar/tar.xz 顺序读取 CCPD，适合 CCPD2019 大包抽取前 N 张。"""
+
+    if not 0 < val_ratio < 1:
+        raise ValueError("val_ratio 必须在 0 到 1 之间")
+
+    import cv2
+    import numpy as np
+
+    output = Path(output_dir)
+    _prepare_yolo_dirs(output)
+    keywords = [item for item in include_keywords or [] if item]
+    total_limit = max_images if max_images is not None else 2_000
+    val_count_target = max(1, round(total_limit * val_ratio))
+    train_count = 0
+    val_count = 0
+    imported = 0
+
+    with tarfile.open(archive, mode="r:*") as tar:
+        for member in tar:
+            if imported >= total_limit:
+                break
+            if not member.isfile():
+                continue
+            source_name = Path(member.name).name
+            if Path(source_name).suffix.lower() not in {".jpg", ".jpeg", ".png", ".bmp"}:
+                continue
+            if not _matches_keywords(member.name, keywords):
+                continue
+            annotation = parse_ccpd_filename(source_name)
+            if annotation is None:
+                continue
+
+            source = tar.extractfile(member)
+            if source is None:
+                continue
+            raw = source.read()
+            array = np.frombuffer(raw, dtype=np.uint8)
+            image = cv2.imdecode(array, cv2.IMREAD_COLOR)
+            if image is None:
+                continue
+
+            split = "val" if imported < val_count_target else "train"
+            target_stem = f"{Path(source_name).stem}_{imported:06d}"
+            target_image = output / "images" / split / f"{target_stem}.jpg"
+            target_label = output / "labels" / split / f"{target_stem}.txt"
+            cv2.imwrite(str(target_image), image)
+
+            height, width = image.shape[:2]
+            target_label.write_text(_bbox_to_yolo_label(annotation["bbox"], width=width, height=height), encoding="utf-8")
+            with (output / f"ocr_{split}.txt").open("a", encoding="utf-8") as file:
+                file.write(f"images/{split}/{target_image.name} {annotation['plate']}\n")
+
+            imported += 1
+            if split == "train":
+                train_count += 1
+            else:
+                val_count += 1
+
+    if imported == 0:
+        raise RuntimeError(f"没有在 CCPD 压缩包中找到可解析图片：{archive}")
+
+    yaml_path = _write_yolo_yaml(output, "plate_ccpd.yaml", ["license_plate"])
+    (output / "source.json").write_text(
+        json.dumps(
+            {
+                "type": "ccpd_tar_sample",
+                "archive": str(archive),
+                "max_images": max_images,
+                "val_ratio": val_ratio,
+                "include_keywords": keywords,
+                "train_images": train_count,
+                "val_images": val_count,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     return YoloDatasetResult(output, yaml_path, train_count, val_count)
 
 
@@ -800,6 +1003,13 @@ def _lookup_ocr_label(image_path: Path, dataset_dir: Path, labels: dict[str, str
     if parsed is not None:
         return str(parsed["plate"])
     return None
+
+
+def _matches_keywords(value: str, keywords: list[str]) -> bool:
+    if not keywords:
+        return True
+    normalized = value.replace("\\", "/").lower()
+    return any(keyword.lower() in normalized for keyword in keywords)
 
 
 def _parse_ccpd_bbox(value: str) -> tuple[float, float, float, float]:

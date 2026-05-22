@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping, Protocol
+from typing import Iterable, Mapping, Protocol
 
 from .behavior_observer import FrameObservationBuilder
 from .clip_assembler import EvidenceClipAssembler, ReadyEvidenceClip
@@ -69,7 +69,7 @@ class AutoEvidenceProcessor:
             observers=observers,
         )
 
-    def process_frames(self, frames: list[VideoFrame]) -> AutoProcessingResult:
+    def process_frames(self, frames: Iterable[VideoFrame]) -> AutoProcessingResult:
         result = AutoProcessingResult()
         for frame in frames:
             result.frames += 1
@@ -120,4 +120,3 @@ def _model_versions_from_clip(clip: ClipFrames) -> dict[str, str]:
         if analysis is not None:
             versions.update(getattr(analysis, "model_versions", {}))
     return versions
-

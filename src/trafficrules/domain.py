@@ -41,4 +41,32 @@ class EvidenceEvent:
 def event_to_dict(event: EvidenceEvent) -> dict[str, Any]:
     data = asdict(event)
     data["occurred_at"] = event.occurred_at.isoformat()
+    data["vehicle_behavior_events"] = _vehicle_behavior_events(event)
     return data
+
+
+def _vehicle_behavior_events(event: EvidenceEvent) -> list[dict[str, Any]]:
+    track = event.source.get("track", {}) if isinstance(event.source, dict) else {}
+    track_id = track.get("track_id")
+    items: list[dict[str, Any]] = []
+    for behavior in event.behaviors:
+        matched_codes = [
+            code
+            for code in event.violation_codes
+            if behavior.tag in code.matched_behavior_tags
+        ]
+        items.append(
+            {
+                "track_id": track_id,
+                "plate": event.plate,
+                "plate_confidence": event.plate_confidence,
+                "behavior": {
+                    "tag": behavior.tag,
+                    "label": behavior.label,
+                    "confidence": behavior.confidence,
+                    "evidence": behavior.evidence,
+                },
+                "violation_codes": [asdict(code) for code in matched_codes],
+            }
+        )
+    return items

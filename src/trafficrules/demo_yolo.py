@@ -171,12 +171,7 @@ def process_demo_video(
     )
 
     try:
-        frames: list[VideoFrame] = []
-        for index, frame in enumerate(source):
-            if max_frames is not None and index >= max_frames:
-                break
-            frames.append(frame)
-        result = processor.process_frames(frames)
+        result = processor.process_frames(_limited_frames(source, max_frames))
         return [archive.event_dir for archive in result.archives]
     finally:
         source.close()
@@ -194,6 +189,13 @@ def _build_plate_reader(name: str) -> PlateReader | None:
     if name == "hyperlpr3":
         return HyperLPR3PlateReader()
     raise ValueError(f"未知车牌识别后端：{name}")
+
+
+def _limited_frames(source: OpenCVVideoSource, max_frames: int | None):
+    for index, frame in enumerate(source):
+        if max_frames is not None and index >= max_frames:
+            break
+        yield frame
 
 
 def _crop_bbox(frame, bbox_xyxy: tuple[float, float, float, float]):

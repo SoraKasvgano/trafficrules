@@ -81,6 +81,30 @@ class TrainingWorkspaceTest(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 workspace.image_path("plate_manual", "train", "../escape.jpg")
 
+    def test_vlm_config_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = TrainingWorkspace(root=temp_dir)
+            saved = workspace.save_vlm_config(
+                {
+                    "base_url": "http://localhost:9999/v1",
+                    "model": "qwen3.5-vl-4b-instruct",
+                    "api_key": "secret-key",
+                    "api_key_env": "OPENAI_API_KEY",
+                    "timeout_seconds": 42,
+                    "min_confidence": 0.33,
+                    "prompt": "请只输出 JSON",
+                }
+            )
+
+            self.assertEqual(saved["base_url"], "http://localhost:9999/v1")
+            self.assertEqual(saved["model"], "qwen3.5-vl-4b-instruct")
+            self.assertEqual(saved["api_key"], "secret-key")
+            self.assertEqual(saved["timeout_seconds"], 42)
+            self.assertEqual(saved["min_confidence"], 0.33)
+            self.assertEqual(saved["prompt"], "请只输出 JSON")
+            self.assertTrue(Path(saved["path"]).is_file())
+            self.assertEqual(workspace.get_vlm_config()["base_url"], "http://localhost:9999/v1")
+
 
 if __name__ == "__main__":
     unittest.main()

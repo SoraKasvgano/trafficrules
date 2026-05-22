@@ -254,6 +254,8 @@ $env:PYTHONPATH='src'
 python -m trafficrules.cli review --host 127.0.0.1 --port 8765
 ```
 
+打开首页后先看摘要和最近事件；事件列表在 `/events`，单条详情在 `/event?dir=...`。
+
 查看事件列表：
 
 ```powershell

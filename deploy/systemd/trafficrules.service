@@ -1,5 +1,5 @@
 [Unit]
-Description=trafficrules front camera evidence recorder
+Description=trafficrules front camera auto evidence recorder
 After=network-online.target
 Wants=network-online.target
 
@@ -7,7 +7,8 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/trafficrules
 Environment=PYTHONPATH=/opt/trafficrules/src
-ExecStart=/usr/bin/python3 -m trafficrules.cli review --host 127.0.0.1 --port 8765
+Environment=TRAFFICRULES_AUTO_DEVICE=cpu
+ExecStart=/usr/bin/python3 -m trafficrules.cli --config /opt/trafficrules/configs/deploy.json --catalog /opt/trafficrules/data/violation_codes.json auto-run camera --device ${TRAFFICRULES_AUTO_DEVICE}
 Restart=on-failure
 RestartSec=5
 User=trafficrules
@@ -15,4 +16,3 @@ Group=trafficrules
 
 [Install]
 WantedBy=multi-user.target
-

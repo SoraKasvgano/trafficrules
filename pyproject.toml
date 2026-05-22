@@ -15,6 +15,10 @@ authors = [
 dependencies = []
 
 [project.optional-dependencies]
+runtime = [
+  "opencv-python>=4.9",
+  "numpy>=1.26"
+]
 vision = [
   "opencv-python>=4.9",
   "numpy>=1.26",
