@@ -16,7 +16,6 @@ events/
 logs/
 tmp/
 datasets/
-runs/
 
 
 # 系统文件

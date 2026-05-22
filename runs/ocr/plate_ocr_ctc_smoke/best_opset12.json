@@ -1,0 +1,11 @@
+{
+  "model": "tiny_ctc_ocr",
+  "charset": "123456789ABCDEFGHJKLMNPRTUVWY",
+  "blank_index": 0,
+  "image_width": 144,
+  "image_height": 32,
+  "input_name": "images",
+  "output_name": "logits",
+  "output_layout": "batch_time_class",
+  "normalization": "grayscale_resize_float_minus_0.5_div_0.5"
+}
